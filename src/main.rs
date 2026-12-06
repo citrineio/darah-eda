@@ -9,6 +9,7 @@ mod interfaces;
 mod interface_catalog;
 mod interface_review;
 mod interface_ui;
+mod mcp;
 mod model;
 mod power;
 mod power_report;
@@ -30,7 +31,34 @@ mod updater;
 mod wires;
 
 fn main() -> eframe::Result<()> {
-    let argument = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
+        if matches!(first, "mcp" | "--mcp") {
+            let mut project = None;
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                if arg.to_str() == Some("--file") {
+                    project = rest.next().map(std::path::PathBuf::from);
+                } else {
+                    project = Some(std::path::PathBuf::from(arg));
+                }
+            }
+            if let Err(err) = mcp::run_stdio(project) {
+                eprintln!("Darah MCP server error: {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        if first == "mcp-config" {
+            if let Err(err) = mcp::run_config_cli(&args[1..]) {
+                eprintln!("Darah MCP config error: {err}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
+    let argument = args.first().map(std::path::PathBuf::from);
     let app_id = if cfg!(feature = "flatpak") { "io.github.citrineio.DarahEDA" } else { "darah-eda" };
     eframe::run_native(
         "Darah EDA",

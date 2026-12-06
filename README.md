@@ -35,6 +35,7 @@ Darah brings those relationships into one editable model. The diagram, requireme
 | **Requirements** | Allocate requirements to the system, blocks, or ports. Record sources, criteria, verification methods, and evidence references, alongside connector mappings and control states. |
 | **Design review** | Inspect failures, warnings, unresolved inputs, manual checks, and satisfied results. Review the whole design or a subsystem, with related findings highlighted on the canvas. |
 | **Exports** | Share diagrams and requirements as PDF, PNG, or SVG; export requirements to CSV. Produce Design Review reports in PDF, HTML, CSV, or Markdown and detailed Power Review reports in PDF, HTML, or CSV. PDF and HTML reviews retain status colors and written verdicts. |
+| **AI agents (MCP)** | Run a built-in Model Context Protocol (`darah-eda mcp`) server so agents like Google Antigravity can inspect, edit, wire, validate, and review `.darah.toml` files with live canvas reload. |
 
 Darah evaluates the values and relationships declared in the model. Circuit simulation, PCB layout, signal-integrity analysis, compliance assessment, and physical verification remain separate engineering activities. A satisfied model check records the outcome within its stated scope.
 
@@ -52,6 +53,7 @@ Linux release downloads are available on the [releases page](https://github.com/
 
 - [Installation and source builds](docs/installation.md)
 - [Using Darah](docs/usage.md)
+- [Connecting AI agents (MCP & Google Antigravity)](docs/mcp.md)
 - [Building and publishing releases](docs/publishing-updates.md)
 - [Release notes](docs/releases/)
 

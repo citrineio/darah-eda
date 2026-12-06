@@ -34,6 +34,38 @@ impl SavedFile {
         self.bytes = bytes;
         Ok(())
     }
+
+    pub fn disk_change_digest(&self) -> Option<[u8; 32]> {
+        let current = fs::read(&self.path).ok()?;
+        if current.as_slice() == self.bytes.as_slice() {
+            return None;
+        }
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&current);
+        Some(digest.into())
+    }
+
+    pub fn reload(&mut self) -> Result<Project> {
+        let bytes = fs::read(&self.path).map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("Project must be UTF-8: {e}"))?;
+        let mut project = decode(text)?;
+        if project.title == crate::model::UNTITLED_PROJECT {
+            if let Some(title) = project_name(&self.path) { project.title = title.to_owned(); }
+        }
+        self.bytes = bytes;
+        Ok(project)
+    }
+}
+
+pub fn save_overwrite(path: &Path, project: &Project) -> Result<()> {
+    let bytes = encode(project)?.into_bytes();
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    let error = |e| format!("Cannot write {}: {e}", path.display());
+    let mut staged = tempfile::NamedTempFile::new_in(folder).map_err(error)?;
+    staged.write_all(&bytes).map_err(error)?;
+    staged.as_file().sync_all().map_err(error)?;
+    staged.persist(path).map_err(|e| error(e.error))?;
+    Ok(())
 }
 
 pub fn project_name(path: &Path) -> Option<&str> {

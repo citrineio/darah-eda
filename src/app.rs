@@ -179,6 +179,11 @@ pub struct Darah {
     new_mode_name: String,
     rename_mode: String,
     spec_editor: spec_ui::Editor,
+    last_disk_check: Instant,
+    disk_conflict: Option<[u8; 32]>,
+    dismissed_disk_digest: Option<[u8; 32]>,
+    show_mcp: bool,
+    mcp_feedback: Option<String>,
 }
 
 impl Darah {
@@ -213,6 +218,11 @@ impl Darah {
             new_mode_name: String::new(), rename_mode: String::new(),
             spec_editor: spec_ui::Editor::default(),
             interface_editor: crate::interface_ui::Editor::default(),
+            last_disk_check: Instant::now(),
+            disk_conflict: None,
+            dismissed_disk_digest: None,
+            show_mcp: false,
+            mcp_feedback: None,
         };
         app.select(Selection::Project);
         if let Some(path) = path {
@@ -229,6 +239,9 @@ impl Darah {
         self.project = project;
         self.file = file;
         self.saved_at = None;
+        self.disk_conflict = None;
+        self.dismissed_disk_digest = None;
+        self.last_disk_check = Instant::now();
         if let Some(file) = &self.file { self.recent.record(&file.path); }
         self.rename_project = None;
         self.port_exit = None;
@@ -566,6 +579,9 @@ impl Darah {
                 if let Some(file) = &self.file { self.recent.record(&file.path); }
                 self.status = "Project saved".into();
                 self.saved_at = Some(Instant::now());
+                self.disk_conflict = None;
+                self.dismissed_disk_digest = None;
+                self.last_disk_check = Instant::now();
                 self.error = None;
                 true
             }
@@ -2004,6 +2020,10 @@ impl Darah {
                     if ui.button(label).clicked() { self.open_interface(block, tab); ui.close_menu(); }
                 }
             });
+            if ui.button("AI Agent").on_hover_text("Connect an MCP client such as Google Antigravity").clicked() {
+                self.show_mcp = !self.show_mcp;
+                self.mcp_feedback = None;
+            }
             self.help.menu(ui, || {
                 #[cfg(target_os = "linux")]
                 self.updater.open(&ctx, true);
@@ -2467,6 +2487,125 @@ fn apply_export_extension(path: &mut PathBuf, extension: &str) {
     }
 }
 
+impl Darah {
+    fn reload_from_disk(&mut self) {
+        let Some(file) = &mut self.file else { return; };
+        match file.reload() {
+            Ok(project) => {
+                let previous = mem::replace(&mut self.project, project);
+                if previous != self.project {
+                    self.undo.push(previous);
+                    if self.undo.len() > HISTORY_LIMIT { self.undo.remove(0); }
+                    self.redo.clear();
+                }
+                self.clean = self.project.clone();
+                self.disk_conflict = None;
+                self.dismissed_disk_digest = None;
+                self.select_applied(self.selected);
+                self.refresh();
+                self.status = "Reloaded external changes from disk".into();
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("External file reload failed: {err}"));
+            }
+        }
+    }
+
+    fn check_disk_changes(&mut self, ctx: &egui::Context) {
+        if self.file.is_none() || self.welcome {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.last_disk_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        let Some(digest) = self.file.as_ref().and_then(SavedFile::disk_change_digest) else {
+            self.disk_conflict = None;
+            self.dismissed_disk_digest = None;
+            return;
+        };
+        if !self.dirty()
+            && !self.port_dirty()
+            && self.pending.is_none()
+            && self.port_exit.is_none()
+            && !self.interface_editor.is_open()
+        {
+            self.reload_from_disk();
+        } else if self.dismissed_disk_digest != Some(digest) {
+            self.disk_conflict = Some(digest);
+        }
+    }
+
+    fn mcp_window(&mut self, ctx: &egui::Context) {
+        if !self.show_mcp {
+            return;
+        }
+        let mut open = self.show_mcp;
+        let project_path = self.file.as_ref().map(|f| f.path.clone());
+        let snippet = crate::mcp::antigravity_config_json(project_path.as_deref());
+        egui::Window::new("Connect AI Agent (MCP)")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.copyable_label(
+                    "Connect Google Antigravity (IDE / CLI) or any MCP client to edit and review this project live.",
+                );
+                ui.add_space(6.0);
+                if let Some(path) = project_path.as_deref() {
+                    ui.copyable_weak(format!("Active project: {}", path.display()));
+                } else {
+                    ui.copyable_weak("No saved file open yet. Save this project to bind it directly, or let the agent call open_project.");
+                }
+                ui.add_space(6.0);
+                ui.copyable_strong("Antigravity mcp_config.json snippet");
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    let mut preview = snippet.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut preview)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copy JSON").clicked() {
+                        ctx.copy_text(snippet.clone());
+                        self.mcp_feedback = Some("Copied mcp_config.json snippet to clipboard.".into());
+                    }
+                    if action_button(ui, "Install to Antigravity Global Config") {
+                        self.mcp_feedback = Some(match crate::mcp::install_antigravity_global(project_path.as_deref()) {
+                            Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
+                            Err(err) => format!("Error: {err}"),
+                        });
+                    }
+                    let workspace_dir = project_path.as_deref().and_then(Path::parent);
+                    if ui
+                        .add_enabled(workspace_dir.is_some(), egui::Button::new("Install to Project Workspace"))
+                        .on_hover_text("Writes .agents/mcp_config.json next to the active .darah.toml file")
+                        .clicked()
+                    {
+                        if let Some(dir) = workspace_dir {
+                            self.mcp_feedback = Some(match crate::mcp::install_workspace_config(dir, project_path.as_deref()) {
+                                Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
+                                Err(err) => format!("Error: {err}"),
+                            });
+                        }
+                    }
+                });
+                if let Some(feedback) = &self.mcp_feedback {
+                    ui.add_space(6.0);
+                    let color = if feedback.starts_with("Error:") { status_color(Status::Fail) } else { ACCENT };
+                    ui.copyable_colored_label(color, feedback);
+                }
+            });
+        self.show_mcp = open;
+    }
+}
+
 impl eframe::App for Darah {
     #[cfg(target_os = "linux")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2474,6 +2613,7 @@ impl eframe::App for Darah {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_disk_changes(ctx);
         #[cfg(target_os = "linux")]
         {
             self.updater.tick(ctx);
@@ -2545,6 +2685,19 @@ impl eframe::App for Darah {
         egui::TopBottomPanel::top("workspaces").show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.workspace_tabs(ui));
         });
+        if !self.welcome && self.disk_conflict.is_some() && self.pending.is_none() && !self.interface_editor.is_open() {
+            egui::TopBottomPanel::top("disk_conflict_banner").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.copyable_colored_label(status_color(Status::Warning), "This project file changed on disk.");
+                    if ui.button("Reload from disk").clicked() {
+                        self.reload_from_disk();
+                    }
+                    if ui.button("Keep local edits").clicked() {
+                        self.dismissed_disk_digest = self.disk_conflict.take();
+                    }
+                });
+            });
+        }
         if !self.welcome && self.pending.is_none() && !self.interface_editor.is_open() && self.rename_project.is_none() {
             let protection = if self.port_exit.is_none() { self.next_protection_prompt() } else { None };
             if self.port_exit.is_some() || protection.is_some() {
@@ -2566,6 +2719,7 @@ impl eframe::App for Darah {
                 if self.add_block.is_some() { self.welcome = false; }
                 self.help_window(ctx);
                 self.interface_window(ctx);
+                self.mcp_window(ctx);
             }
             if !self.welcome { ctx.request_repaint(); }
             return;
@@ -2624,6 +2778,7 @@ impl eframe::App for Darah {
             self.power_window(ctx);
             self.help_window(ctx);
             self.interface_window(ctx);
+            self.mcp_window(ctx);
         }
     }
 }
