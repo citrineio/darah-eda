@@ -14,7 +14,7 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
@@ -158,6 +158,7 @@ impl Drop for LiveBridge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
+    Acp,
     OpenAiCompatible,
     Anthropic,
 }
@@ -165,6 +166,7 @@ pub enum Provider {
 impl Provider {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Acp => "Local Coding Agent (ACP — uses your CLI login)",
             Self::OpenAiCompatible => "OpenAI-compatible (Gemini / OpenAI / OpenRouter / Ollama)",
             Self::Anthropic => "Anthropic Messages API (Claude)",
         }
@@ -207,12 +209,143 @@ impl ApprovalPolicy {
 pub struct AgentProfile {
     pub name: String,
     pub provider: Provider,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub api_key: String,
     #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
     pub approval: ApprovalPolicy,
+}
+
+fn find_executable(names: &[&str]) -> Option<PathBuf> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        search_dirs.push(home.join(".antigravity/bin"));
+        search_dirs.push(home.join(".local/bin"));
+        search_dirs.push(home.join(".npm-global/bin"));
+        search_dirs.push(home.join(".cargo/bin"));
+    }
+    for dir in search_dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                for ext in ["exe", "cmd", "bat"] {
+                    let win = dir.join(format!("{name}.{ext}"));
+                    if win.is_file() {
+                        return Some(win);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_local_acp_agents() -> Vec<AgentProfile> {
+    let mut found = Vec::new();
+    let has_npx = find_executable(&["npx"]);
+
+    if let Some(agy) = find_executable(&["agy"]) {
+        found.push(AgentProfile {
+            name: "Google Antigravity (ACP)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: agy.display().to_string(),
+            args: vec!["acp".into()],
+            approval: ApprovalPolicy::Edits,
+        });
+    }
+
+    if let Some(acp) = find_executable(&["claude-agent-acp", "claude-code-acp"]) {
+        found.push(AgentProfile {
+            name: "Claude Code (ACP)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: acp.display().to_string(),
+            args: Vec::new(),
+            approval: ApprovalPolicy::Edits,
+        });
+    } else if let (Some(_claude), Some(npx)) = (find_executable(&["claude"]), has_npx.as_ref()) {
+        found.push(AgentProfile {
+            name: "Claude Code (ACP via npx)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: npx.display().to_string(),
+            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
+            approval: ApprovalPolicy::Edits,
+        });
+    }
+
+    if let Some(acp) = find_executable(&["codex-acp"]) {
+        found.push(AgentProfile {
+            name: "OpenAI Codex (ACP)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: acp.display().to_string(),
+            args: Vec::new(),
+            approval: ApprovalPolicy::Edits,
+        });
+    } else if let (Some(_codex), Some(npx)) = (find_executable(&["codex"]), has_npx.as_ref()) {
+        found.push(AgentProfile {
+            name: "OpenAI Codex (ACP via npx)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: npx.display().to_string(),
+            args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()],
+            approval: ApprovalPolicy::Edits,
+        });
+    }
+
+    if let Some(opencode) = find_executable(&["opencode"]) {
+        found.push(AgentProfile {
+            name: "OpenCode (ACP)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: opencode.display().to_string(),
+            args: vec!["acp".into()],
+            approval: ApprovalPolicy::Edits,
+        });
+    }
+
+    if let Some(gemini) = find_executable(&["gemini"]) {
+        found.push(AgentProfile {
+            name: "Gemini CLI (ACP)".into(),
+            provider: Provider::Acp,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            command: gemini.display().to_string(),
+            args: vec!["--experimental-acp".into()],
+            approval: ApprovalPolicy::Edits,
+        });
+    }
+
+    found
 }
 
 impl AgentProfile {
@@ -247,51 +380,60 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self {
-            selected: 0,
-            profiles: vec![
-                AgentProfile {
-                    name: "Google Gemini".into(),
-                    provider: Provider::OpenAiCompatible,
-                    endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
-                    model: "gemini-2.5-flash".into(),
-                    api_key: "$GEMINI_API_KEY".into(),
-                    approval: ApprovalPolicy::Edits,
-                },
-                AgentProfile {
-                    name: "OpenRouter".into(),
-                    provider: Provider::OpenAiCompatible,
-                    endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
-                    model: "google/gemini-2.5-flash".into(),
-                    api_key: "$OPENROUTER_API_KEY".into(),
-                    approval: ApprovalPolicy::Edits,
-                },
-                AgentProfile {
-                    name: "Anthropic Claude".into(),
-                    provider: Provider::Anthropic,
-                    endpoint: "https://api.anthropic.com/v1/messages".into(),
-                    model: "claude-sonnet-4-20250514".into(),
-                    api_key: "$ANTHROPIC_API_KEY".into(),
-                    approval: ApprovalPolicy::Edits,
-                },
-                AgentProfile {
-                    name: "Local Ollama".into(),
-                    provider: Provider::OpenAiCompatible,
-                    endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
-                    model: "qwen2.5-coder:14b".into(),
-                    api_key: String::new(),
-                    approval: ApprovalPolicy::Edits,
-                },
-                AgentProfile {
-                    name: "Local LM Studio".into(),
-                    provider: Provider::OpenAiCompatible,
-                    endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
-                    model: "local-model".into(),
-                    api_key: String::new(),
-                    approval: ApprovalPolicy::Edits,
-                },
-            ],
-        }
+        let mut profiles = detect_local_acp_agents();
+        profiles.extend([
+            AgentProfile {
+                name: "Google Gemini (API)".into(),
+                provider: Provider::OpenAiCompatible,
+                endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+                model: "gemini-2.5-flash".into(),
+                api_key: "$GEMINI_API_KEY".into(),
+                command: String::new(),
+                args: Vec::new(),
+                approval: ApprovalPolicy::Edits,
+            },
+            AgentProfile {
+                name: "OpenRouter (API)".into(),
+                provider: Provider::OpenAiCompatible,
+                endpoint: "https://openrouter.ai/api/v1/chat/completions".into(),
+                model: "google/gemini-2.5-flash".into(),
+                api_key: "$OPENROUTER_API_KEY".into(),
+                command: String::new(),
+                args: Vec::new(),
+                approval: ApprovalPolicy::Edits,
+            },
+            AgentProfile {
+                name: "Anthropic Claude (API)".into(),
+                provider: Provider::Anthropic,
+                endpoint: "https://api.anthropic.com/v1/messages".into(),
+                model: "claude-sonnet-4-20250514".into(),
+                api_key: "$ANTHROPIC_API_KEY".into(),
+                command: String::new(),
+                args: Vec::new(),
+                approval: ApprovalPolicy::Edits,
+            },
+            AgentProfile {
+                name: "Local Ollama".into(),
+                provider: Provider::OpenAiCompatible,
+                endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                model: "qwen2.5-coder:14b".into(),
+                api_key: String::new(),
+                command: String::new(),
+                args: Vec::new(),
+                approval: ApprovalPolicy::Edits,
+            },
+            AgentProfile {
+                name: "Local LM Studio".into(),
+                provider: Provider::OpenAiCompatible,
+                endpoint: "http://127.0.0.1:1234/v1/chat/completions".into(),
+                model: "local-model".into(),
+                api_key: String::new(),
+                command: String::new(),
+                args: Vec::new(),
+                approval: ApprovalPolicy::Edits,
+            },
+        ]);
+        Self { selected: 0, profiles }
     }
 }
 
@@ -310,6 +452,24 @@ fn agents_config_path() -> Option<PathBuf> {
 }
 
 impl AgentConfig {
+    pub fn merge_detected_acp(&mut self) -> usize {
+        let detected = detect_local_acp_agents();
+        let mut added = 0;
+        for agent in detected.into_iter().rev() {
+            let exists = self.profiles.iter().any(|p| {
+                p.provider == Provider::Acp && p.command == agent.command && p.args == agent.args
+            });
+            if !exists {
+                self.profiles.insert(0, agent);
+                added += 1;
+            }
+        }
+        if added > 0 && self.profiles.get(self.selected).is_some_and(|p| p.provider != Provider::Acp) {
+            self.selected = 0;
+        }
+        added
+    }
+
     pub fn load() -> Self {
         let mut loaded = agents_config_path()
             .and_then(|path| fs::read_to_string(path).ok())
@@ -317,6 +477,8 @@ impl AgentConfig {
             .unwrap_or_default();
         if loaded.profiles.is_empty() {
             loaded = Self::default();
+        } else {
+            loaded.merge_detected_acp();
         }
         if loaded.selected >= loaded.profiles.len() {
             loaded.selected = 0;
@@ -512,6 +674,66 @@ struct LlmTurn {
     tool_calls: Vec<PendingToolCall>,
 }
 
+#[derive(Clone, Debug)]
+struct AcpPermissionOption {
+    option_id: String,
+    name: String,
+    kind: String,
+}
+
+#[derive(Clone, Debug)]
+struct AcpPermissionRequest {
+    title: String,
+    tool_name: String,
+    options: Vec<AcpPermissionOption>,
+    reply: Sender<Option<String>>,
+}
+
+enum AcpEvent {
+    Chunk(String),
+    ToolCall { name: String, summary: String, is_error: bool },
+    Permission(AcpPermissionRequest),
+    TurnDone,
+    Error(String),
+}
+
+enum AcpCommand {
+    Prompt { text: String, attachments: Vec<FileAttachment> },
+    Cancel,
+    Shutdown,
+}
+
+struct AcpSession {
+    profile_key: (String, Vec<String>),
+    cmd_tx: Sender<AcpCommand>,
+    event_rx: Receiver<AcpEvent>,
+}
+
+impl AcpSession {
+    fn spawn(
+        profile: &AgentProfile,
+        cwd: PathBuf,
+        bridge_addr: String,
+        ctx: egui::Context,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<AcpCommand>();
+        let (event_tx, event_rx) = mpsc::channel::<AcpEvent>();
+        let profile_key = (profile.command.clone(), profile.args.clone());
+        let cmd_str = profile.command.clone();
+        let args = profile.args.clone();
+        thread::spawn(move || {
+            acp_worker_loop(cmd_str, args, cwd, bridge_addr, cmd_rx, event_tx, ctx);
+        });
+        Self { profile_key, cmd_tx, event_rx }
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(AcpCommand::Shutdown);
+    }
+}
+
 pub struct AgentPanel {
     pub open: bool,
     pub config: AgentConfig,
@@ -527,6 +749,10 @@ pub struct AgentPanel {
     turn_snapshot: Option<Project>,
     turn_mutated: bool,
     in_flight: Option<Receiver<Result<LlmTurn>>>,
+    acp_session: Option<AcpSession>,
+    acp_busy: bool,
+    acp_permission: Option<AcpPermissionRequest>,
+    acp_stream_idx: Option<usize>,
     settings_status: Option<String>,
 }
 
@@ -547,6 +773,10 @@ impl Default for AgentPanel {
             turn_snapshot: None,
             turn_mutated: false,
             in_flight: None,
+            acp_session: None,
+            acp_busy: false,
+            acp_permission: None,
+            acp_stream_idx: None,
             settings_status: None,
         }
     }
@@ -579,8 +809,12 @@ impl AgentPanel {
         self.items.push(ChatItem::Error { text: message });
     }
 
+    pub fn wants_live_bridge(&self) -> bool {
+        self.open && self.config.active().provider == Provider::Acp
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.in_flight.is_some() || !self.pending_calls.is_empty()
+        self.in_flight.is_some() || !self.pending_calls.is_empty() || self.acp_busy || self.acp_permission.is_some()
     }
 
     pub fn clear_chat(&mut self) {
@@ -588,6 +822,10 @@ impl AgentPanel {
         self.history.clear();
         self.pending_calls.clear();
         self.in_flight = None;
+        self.acp_busy = false;
+        self.acp_permission = None;
+        self.acp_stream_idx = None;
+        self.acp_session = None;
         self.turn_snapshot = None;
         self.turn_mutated = false;
         self.auto_approve_turn = false;
@@ -650,6 +888,9 @@ impl AgentPanel {
             }
         }
 
+        // 1b. Poll streaming ACP agent events.
+        self.poll_acp_events(ctx, &mut outcome);
+
         // 2. Auto-execute any queued tool calls that do not require user approval.
         self.drain_auto_approved_calls(ctx, project, path_label, &mut outcome);
 
@@ -680,6 +921,7 @@ impl AgentPanel {
                     for idx in 0..self.config.profiles.len() {
                         let label = self.config.profiles[idx].name.clone();
                         if ui.selectable_value(&mut self.config.selected, idx, label).clicked() {
+                            self.acp_session = None;
                             let _ = self.config.save();
                         }
                     }
@@ -725,7 +967,7 @@ impl AgentPanel {
         }
 
         // 4. Transcript scroll area
-        let footer_reserve = if !self.pending_calls.is_empty() { 190.0 } else { 125.0 };
+        let footer_reserve = if !self.pending_calls.is_empty() || self.acp_permission.is_some() { 190.0 } else { 125.0 };
         let scroll_height = (ui.available_height() - footer_reserve).max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("agent_chat_scroll")
@@ -774,7 +1016,7 @@ impl AgentPanel {
                     }
                     ui.add_space(4.0);
                 }
-                if self.in_flight.is_some() {
+                if self.in_flight.is_some() || self.acp_busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.copyable_weak("Thinking…");
@@ -782,7 +1024,37 @@ impl AgentPanel {
                 }
             });
 
-        // 5. Interactive approval card when a tool call needs permission
+        // 5. Interactive approval card (HTTP tool call or ACP permission request)
+        if let Some(req) = self.acp_permission.clone() {
+            ui.separator();
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(44, 38, 28))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.copyable_colored_label(
+                        status_color(Status::Warning),
+                        format!("Agent permission: {}", req.title),
+                    );
+                    if !req.tool_name.is_empty() {
+                        ui.copyable_weak(&req.tool_name);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for opt in &req.options {
+                            if ui.button(&opt.name).clicked() {
+                                if opt.kind.contains("always") {
+                                    self.auto_approve_turn = true;
+                                }
+                                let _ = req.reply.send(Some(opt.option_id.clone()));
+                                self.acp_permission = None;
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            let _ = req.reply.send(None);
+                            self.acp_permission = None;
+                        }
+                    });
+                });
+        }
         if let Some(front) = self.pending_calls.front().cloned() {
             ui.separator();
             egui::Frame::group(ui.style())
@@ -877,7 +1149,12 @@ impl AgentPanel {
             if ui.add_enabled(can_send, egui::Button::new(RichText::new("Send").strong())).clicked()
                 || (enter_send && can_send)
             {
-                self.send_user_message(ctx, project);
+                self.send_user_message(ctx, project, path_label, bridge_addr);
+            }
+            if self.acp_busy && ui.small_button("Stop").clicked() {
+                if let Some(sess) = &self.acp_session {
+                    let _ = sess.cmd_tx.send(AcpCommand::Cancel);
+                }
             }
             ui.copyable_weak("Enter to send · Shift+Enter newline");
         });
@@ -886,36 +1163,73 @@ impl AgentPanel {
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
-        let profile = self.config.active_mut();
-        ui.copyable_strong("Agent endpoint settings");
-        ui.horizontal(|ui| {
-            ui.copyable_label("Name:");
-            ui.add(egui::TextEdit::singleline(&mut profile.name).desired_width(f32::INFINITY).with_copy_menu());
-        });
-        egui::ComboBox::from_id_salt("agent_provider_combo")
-            .selected_text(profile.provider.label())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut profile.provider, Provider::OpenAiCompatible, Provider::OpenAiCompatible.label());
-                ui.selectable_value(&mut profile.provider, Provider::Anthropic, Provider::Anthropic.label());
+        let mut args_joined = self.config.active().args.join(" ");
+        {
+            let profile = self.config.active_mut();
+            ui.copyable_strong("Agent settings");
+            ui.horizontal(|ui| {
+                ui.copyable_label("Name:");
+                ui.add(egui::TextEdit::singleline(&mut profile.name).desired_width(f32::INFINITY).with_copy_menu());
             });
-        ui.horizontal(|ui| {
-            ui.copyable_label("URL:");
-            ui.add(egui::TextEdit::singleline(&mut profile.endpoint).desired_width(f32::INFINITY).with_copy_menu());
-        });
-        ui.horizontal(|ui| {
-            ui.copyable_label("Model:");
-            ui.add(egui::TextEdit::singleline(&mut profile.model).desired_width(f32::INFINITY).with_copy_menu());
-        });
-        ui.horizontal(|ui| {
-            ui.copyable_label("Key:");
-            ui.add(
-                egui::TextEdit::singleline(&mut profile.api_key)
-                    .hint_text("$GEMINI_API_KEY or blank for Ollama")
-                    .desired_width(f32::INFINITY)
-                    .with_copy_menu(),
-            );
-        });
+            egui::ComboBox::from_id_salt("agent_provider_combo")
+                .selected_text(profile.provider.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut profile.provider, Provider::Acp, Provider::Acp.label());
+                    ui.selectable_value(&mut profile.provider, Provider::OpenAiCompatible, Provider::OpenAiCompatible.label());
+                    ui.selectable_value(&mut profile.provider, Provider::Anthropic, Provider::Anthropic.label());
+                });
+            if profile.provider == Provider::Acp {
+                ui.horizontal(|ui| {
+                    ui.copyable_label("Command:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.command)
+                            .hint_text("e.g. agy, claude-agent-acp, codex-acp, opencode")
+                            .desired_width(f32::INFINITY)
+                            .with_copy_menu(),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.copyable_label("Args:");
+                    if ui.add(
+                        egui::TextEdit::singleline(&mut args_joined)
+                            .hint_text("e.g. acp")
+                            .desired_width(f32::INFINITY)
+                            .with_copy_menu(),
+                    ).changed() {
+                        profile.args = args_joined.split_whitespace().map(str::to_owned).collect();
+                    }
+                });
+                ui.copyable_weak("Runs under your own signed-in CLI account — no API key required.");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.copyable_label("URL:");
+                    ui.add(egui::TextEdit::singleline(&mut profile.endpoint).desired_width(f32::INFINITY).with_copy_menu());
+                });
+                ui.horizontal(|ui| {
+                    ui.copyable_label("Model:");
+                    ui.add(egui::TextEdit::singleline(&mut profile.model).desired_width(f32::INFINITY).with_copy_menu());
+                });
+                ui.horizontal(|ui| {
+                    ui.copyable_label("Key:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.api_key)
+                            .hint_text("$GEMINI_API_KEY or blank for Ollama")
+                            .desired_width(f32::INFINITY)
+                            .with_copy_menu(),
+                    );
+                });
+            }
+        }
         ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Detect local agents").clicked() {
+                let added = self.config.merge_detected_acp();
+                let _ = self.config.save();
+                self.settings_status = Some(if added > 0 {
+                    format!("Detected {added} new local ACP agent(s).")
+                } else {
+                    "Local ACP agent scan complete (no new agents found on PATH).".into()
+                });
+            }
             if ui.small_button("Save settings").clicked() {
                 self.settings_status = Some(match self.config.save() {
                     Ok(()) => "Saved to agents.toml".into(),
@@ -929,6 +1243,8 @@ impl AgentPanel {
                     endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
                     model: "qwen2.5-coder:14b".into(),
                     api_key: String::new(),
+                    command: String::new(),
+                    args: Vec::new(),
                     approval: ApprovalPolicy::Edits,
                 });
                 self.config.selected = self.config.profiles.len() - 1;
@@ -947,7 +1263,7 @@ impl AgentPanel {
         }
     }
 
-    fn send_user_message(&mut self, ctx: &egui::Context, project: &Project) {
+    fn send_user_message(&mut self, ctx: &egui::Context, project: &Project, path_label: &str, bridge_addr: Option<&str>) {
         let user_text = self.input.trim().to_owned();
         if user_text.is_empty() {
             return;
@@ -972,12 +1288,16 @@ impl AgentPanel {
             )
         };
 
-        self.history.push(HistoryMessage::User { text: full_prompt, attachments });
         self.turn_snapshot = Some(project.clone());
         self.turn_mutated = false;
         self.auto_approve_turn = false;
         self.rounds_used = 0;
-        self.dispatch_llm_request(ctx);
+        if self.config.active().provider == Provider::Acp {
+            self.dispatch_acp_prompt(ctx, path_label, bridge_addr, full_prompt, attachments);
+        } else {
+            self.history.push(HistoryMessage::User { text: full_prompt, attachments });
+            self.dispatch_llm_request(ctx);
+        }
     }
 
     fn drain_auto_approved_calls(
@@ -1078,6 +1398,513 @@ impl AgentPanel {
             let _ = tx.send(result);
             ctx_clone.request_repaint();
         });
+    }
+}
+
+
+impl AgentPanel {
+    fn dispatch_acp_prompt(
+        &mut self,
+        ctx: &egui::Context,
+        path_label: &str,
+        bridge_addr: Option<&str>,
+        text: String,
+        attachments: Vec<FileAttachment>,
+    ) {
+        let Some(addr) = bridge_addr else {
+            self.items.push(ChatItem::Error {
+                text: "Live MCP bridge is not running. Click MCP -> Start live bridge (or reopen Assistant).".into(),
+            });
+            return;
+        };
+        let profile = self.config.active();
+        if profile.command.trim().is_empty() {
+            self.items.push(ChatItem::Error {
+                text: "ACP command is empty. Open Settings -> Command or click Detect local agents.".into(),
+            });
+            return;
+        }
+        let key = (profile.command.clone(), profile.args.clone());
+        let needs_respawn = self
+            .acp_session
+            .as_ref()
+            .is_none_or(|sess| sess.profile_key != key);
+        if needs_respawn {
+            let cwd = Path::new(path_label)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            self.acp_session = Some(AcpSession::spawn(profile, cwd, addr.to_owned(), ctx.clone()));
+        }
+        self.acp_busy = true;
+        self.acp_stream_idx = None;
+        if let Some(sess) = &self.acp_session {
+            if sess.cmd_tx.send(AcpCommand::Prompt { text, attachments }).is_err() {
+                self.acp_busy = false;
+                self.acp_session = None;
+                self.items.push(ChatItem::Error {
+                    text: "ACP agent process exited unexpectedly. Send again to restart.".into(),
+                });
+            }
+        }
+    }
+
+    fn poll_acp_events(&mut self, ctx: &egui::Context, outcome: &mut AgentFrameOutcome) {
+        let mut events = Vec::new();
+        if let Some(sess) = &self.acp_session {
+            while let Ok(ev) = sess.event_rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if self.acp_busy {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        for ev in events {
+            match ev {
+                AcpEvent::Chunk(chunk) => {
+                    if let Some(idx) = self.acp_stream_idx {
+                        if let Some(ChatItem::Assistant { text }) = self.items.get_mut(idx) {
+                            text.push_str(&chunk);
+                            continue;
+                        }
+                    }
+                    self.acp_stream_idx = Some(self.items.len());
+                    self.items.push(ChatItem::Assistant { text: chunk });
+                }
+                AcpEvent::ToolCall { name, summary, is_error } => {
+                    self.acp_stream_idx = None;
+                    self.items.push(ChatItem::ToolLog { name, summary, is_error });
+                }
+                AcpEvent::Permission(req) => {
+                    let policy = self.config.active().approval;
+                    let raw_tool = req.tool_name.split_whitespace().next().unwrap_or(&req.tool_name);
+                    let mcp_tool = raw_tool.strip_prefix("mcp__darah-eda__").unwrap_or(raw_tool);
+                    if self.auto_approve_turn || !policy.requires_approval(mcp_tool) {
+                        if let Some(opt_id) = pick_allow_option(&req.options) {
+                            let _ = req.reply.send(Some(opt_id));
+                            continue;
+                        }
+                    }
+                    self.acp_permission = Some(req);
+                }
+                AcpEvent::TurnDone => {
+                    self.acp_busy = false;
+                    self.acp_stream_idx = None;
+                    self.finish_turn(outcome);
+                }
+                AcpEvent::Error(err) => {
+                    self.acp_busy = false;
+                    self.acp_stream_idx = None;
+                    self.items.push(ChatItem::Error { text: err });
+                    self.finish_turn(outcome);
+                }
+            }
+        }
+    }
+}
+
+fn pick_allow_option(options: &[AcpPermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|o| o.kind == "allow_once")
+        .or_else(|| options.iter().find(|o| o.kind.starts_with("allow")))
+        .map(|o| o.option_id.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Agent Client Protocol (ACP) Stdio Subprocess Worker
+// ---------------------------------------------------------------------------
+
+struct AcpProcess {
+    child: Child,
+    stdin: BufWriter<std::process::ChildStdin>,
+    msg_rx: Receiver<std::result::Result<Value, String>>,
+    next_id: u64,
+    session_id: Option<String>,
+}
+
+impl Drop for AcpProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl AcpProcess {
+    fn start(command: &str, args: &[String], cwd: &Path) -> Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Cannot launch ACP agent '{command}': {e}"))?;
+        let stdin = BufWriter::new(child.stdin.take().ok_or("Missing ACP stdin.")?);
+        let stdout = child.stdout.take().ok_or("Missing ACP stdout.")?;
+        let stderr = child.stderr.take();
+
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let err_tx = msg_tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            if msg_tx.send(Ok(val)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = err_tx.send(Err(format!("ACP stdout error: {e}")));
+                        break;
+                    }
+                }
+            }
+            if let Some(err_stream) = stderr {
+                let mut err_buf = String::new();
+                let mut r = BufReader::new(err_stream);
+                let _ = std::io::Read::read_to_string(&mut r, &mut err_buf);
+                let trimmed = err_buf.trim();
+                if !trimmed.is_empty() {
+                    let preview: String = trimmed.chars().take(400).collect();
+                    let _ = err_tx.send(Err(format!("ACP agent exited: {preview}")));
+                } else {
+                    let _ = err_tx.send(Err("ACP agent closed stdout.".into()));
+                }
+            }
+        });
+
+        Ok(Self { child, stdin, msg_rx, next_id: 1, session_id: None })
+    }
+
+    fn send_json(&mut self, value: &Value) -> Result<()> {
+        let line = value.to_string();
+        writeln!(self.stdin, "{line}")
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("Failed writing to ACP agent: {e}"))
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        event_tx: &Sender<AcpEvent>,
+        ctx: &egui::Context,
+    ) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))?;
+
+        loop {
+            let msg = self
+                .msg_rx
+                .recv_timeout(Duration::from_secs(180))
+                .map_err(|_| format!("Timed out waiting for ACP response to {method}."))??;
+
+            // Match response for our request ID
+            if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() {
+                if let Some(err) = msg.get("error") {
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                    let message = err.get("message").and_then(Value::as_str).unwrap_or("ACP error");
+                    return Err(format!("ACP {method} failed ({code}): {message}"));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+
+            // Handle agent -> client request (such as session/request_permission)
+            if let (Some(req_id), Some(req_method)) = (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str)) {
+                let req_params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let result = self.handle_agent_request(req_method, &req_params, event_tx, ctx);
+                let reply = match result {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
+                    Err(err_msg) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": err_msg } }),
+                };
+                self.send_json(&reply)?;
+                continue;
+            }
+
+            // Handle streaming notification (session/update)
+            if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                if let Some(update) = msg.get("params").and_then(|p| p.get("update")) {
+                    handle_acp_update(update, event_tx, ctx);
+                }
+            }
+        }
+    }
+
+    fn handle_agent_request(
+        &self,
+        method: &str,
+        params: &Value,
+        event_tx: &Sender<AcpEvent>,
+        ctx: &egui::Context,
+    ) -> Result<Value> {
+        if method == "session/request_permission" {
+            let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+            let title = tool_call
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Tool call")
+                .to_owned();
+            let tool_name = tool_call
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let options: Vec<AcpPermissionOption> = params
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|o| {
+                            Some(AcpPermissionOption {
+                                option_id: o.get("optionId")?.as_str()?.to_owned(),
+                                name: o.get("name")?.as_str()?.to_owned(),
+                                kind: o.get("kind").and_then(Value::as_str).unwrap_or("allow_once").to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let _ = event_tx.send(AcpEvent::Permission(AcpPermissionRequest {
+                title,
+                tool_name,
+                options,
+                reply: reply_tx,
+            }));
+            ctx.request_repaint();
+
+            return match reply_rx.recv_timeout(Duration::from_secs(300)) {
+                Ok(Some(option_id)) => Ok(json!({
+                    "outcome": { "outcome": "selected", "optionId": option_id }
+                })),
+                _ => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+            };
+        }
+        Err(format!("Unsupported ACP client method: {method}"))
+    }
+}
+
+fn handle_acp_update(update: &Value, event_tx: &Sender<AcpEvent>, ctx: &egui::Context) {
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
+                let _ = event_tx.send(AcpEvent::Chunk(text.to_owned()));
+                ctx.request_repaint();
+            }
+        }
+        Some("tool_call") => {
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            let _ = event_tx.send(AcpEvent::ToolCall {
+                name: title,
+                summary: "running".into(),
+                is_error: false,
+            });
+            ctx.request_repaint();
+        }
+        Some("tool_call_update") => {
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "completed" | "failed") {
+                let title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let _ = event_tx.send(AcpEvent::ToolCall {
+                    name: title,
+                    summary: status.into(),
+                    is_error: status == "failed",
+                });
+                ctx.request_repaint();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_acp_prompt_blocks(text: &str, attachments: &[FileAttachment]) -> Vec<Value> {
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    for att in attachments {
+        match &att.kind {
+            AttachmentKind::Image { mime, base64 } => {
+                blocks.push(json!({
+                    "type": "image",
+                    "data": base64,
+                    "mimeType": mime
+                }));
+            }
+            AttachmentKind::Pdf { extracted_text, .. } => {
+                if let Some(extracted) = extracted_text {
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": format!("Attached PDF '{}' (extracted text):\n{extracted}", att.name)
+                    }));
+                } else {
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": format!("Attached PDF '{}' (binary PDF; install pdftotext for inline text extraction).", att.name)
+                    }));
+                }
+            }
+            AttachmentKind::Text { content } => {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("Attached file '{}':\n```\n{content}\n```", att.name)
+                }));
+            }
+        }
+    }
+    blocks
+}
+
+fn acp_worker_loop(
+    command: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    bridge_addr: String,
+    cmd_rx: Receiver<AcpCommand>,
+    event_tx: Sender<AcpEvent>,
+    ctx: egui::Context,
+) {
+    let mut proc_opt: Option<AcpProcess> = None;
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            AcpCommand::Shutdown => break,
+            AcpCommand::Cancel => {
+                if let Some(proc) = proc_opt.as_mut() {
+                    if let Some(sid) = &proc.session_id {
+                        let _ = proc.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": { "sessionId": sid }
+                        }));
+                    }
+                }
+            }
+            AcpCommand::Prompt { text, attachments } => {
+                if proc_opt.is_none() {
+                    match AcpProcess::start(&command, &args, &cwd) {
+                        Ok(mut proc) => {
+                            let init_res = proc.call(
+                                "initialize",
+                                json!({
+                                    "protocolVersion": 1,
+                                    "clientCapabilities": {
+                                        "fs": { "readTextFile": false, "writeTextFile": false },
+                                        "terminal": false
+                                    },
+                                    "clientInfo": {
+                                        "name": "darah-eda",
+                                        "title": "Darah EDA",
+                                        "version": env!("CARGO_PKG_VERSION")
+                                    }
+                                }),
+                                &event_tx,
+                                &ctx,
+                            );
+                            let init_val = match init_res {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let _ = event_tx.send(AcpEvent::Error(e));
+                                    ctx.request_repaint();
+                                    continue;
+                                }
+                            };
+
+                            let mcp_servers = json!([{
+                                "name": "darah-eda",
+                                "command": mcp::executable_path(),
+                                "args": ["mcp", "--connect", bridge_addr]
+                            }]);
+                            let session_params = json!({
+                                "cwd": cwd.display().to_string(),
+                                "mcpServers": mcp_servers
+                            });
+                            let mut session_res = proc.call("session/new", session_params.clone(), &event_tx, &ctx);
+                            if let Err(ref err) = session_res {
+                                if err.contains("-32000") || err.to_lowercase().contains("auth") {
+                                    if let Some(method_id) = init_val
+                                        .get("authMethods")
+                                        .and_then(Value::as_array)
+                                        .and_then(|arr| arr.first())
+                                        .and_then(|m| m.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        if proc.call("authenticate", json!({ "methodId": method_id }), &event_tx, &ctx).is_ok() {
+                                            session_res = proc.call("session/new", session_params, &event_tx, &ctx);
+                                        }
+                                    }
+                                }
+                            }
+                            match session_res {
+                                Ok(res) => {
+                                    let Some(sid) = res.get("sessionId").and_then(Value::as_str) else {
+                                        let _ = event_tx.send(AcpEvent::Error("ACP session/new returned no sessionId.".into()));
+                                        ctx.request_repaint();
+                                        continue;
+                                    };
+                                    proc.session_id = Some(sid.to_owned());
+                                    proc_opt = Some(proc);
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(AcpEvent::Error(e));
+                                    ctx.request_repaint();
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(AcpEvent::Error(e));
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(proc) = proc_opt.as_mut() else { continue; };
+                let sid = proc.session_id.clone().unwrap_or_default();
+                let blocks = build_acp_prompt_blocks(&text, &attachments);
+                match proc.call(
+                    "session/prompt",
+                    json!({ "sessionId": sid, "prompt": blocks }),
+                    &event_tx,
+                    &ctx,
+                ) {
+                    Ok(_) => {
+                        let _ = event_tx.send(AcpEvent::TurnDone);
+                    }
+                    Err(e) => {
+                        proc_opt = None;
+                        let _ = event_tx.send(AcpEvent::Error(e));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -1375,6 +2202,7 @@ fn execute_llm_turn(profile: &AgentProfile, history: &[HistoryMessage]) -> Resul
     let payload = match profile.provider {
         Provider::OpenAiCompatible => build_openai_payload(&profile.model, history),
         Provider::Anthropic => build_anthropic_payload(&profile.model, history),
+        Provider::Acp => return Err("ACP agents use stdio subprocesses, not HTTP.".into()),
     };
 
     let mut body_file = tempfile::NamedTempFile::new()
@@ -1404,6 +2232,7 @@ fn execute_llm_turn(profile: &AgentProfile, history: &[HistoryMessage]) -> Resul
                 curl_cfg.push_str(&format!("header = \"x-api-key: {}\"\n", escape_curl_value(&key)?));
             }
         }
+        Provider::Acp => return Err("ACP agents use stdio subprocesses, not HTTP.".into()),
     }
 
     let mut child = Command::new("curl")
@@ -1438,6 +2267,7 @@ fn execute_llm_turn(profile: &AgentProfile, history: &[HistoryMessage]) -> Resul
     match profile.provider {
         Provider::OpenAiCompatible => parse_openai_response(&response_json),
         Provider::Anthropic => parse_anthropic_response(&response_json),
+        Provider::Acp => Err("ACP agents use stdio subprocesses, not HTTP.".into()),
     }
 }
 
@@ -1546,5 +2376,26 @@ mod tests {
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[2]["type"], "document");
+
+        let acp_blocks = build_acp_prompt_blocks(
+            "Check this board",
+            &[FileAttachment {
+                name: "pinout.png".into(),
+                kind: AttachmentKind::Image { mime: "image/png".into(), base64: "AAAA".into() },
+            }],
+        );
+        assert_eq!(acp_blocks.len(), 2);
+        assert_eq!(acp_blocks[1]["type"], "image");
+        assert_eq!(acp_blocks[1]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn acp_permission_option_prefers_allow_once() {
+        let opts = vec![
+            AcpPermissionOption { option_id: "rej".into(), name: "Reject".into(), kind: "reject_once".into() },
+            AcpPermissionOption { option_id: "all".into(), name: "Always".into(), kind: "allow_always".into() },
+            AcpPermissionOption { option_id: "once".into(), name: "Allow".into(), kind: "allow_once".into() },
+        ];
+        assert_eq!(pick_allow_option(&opts).as_deref(), Some("once"));
     }
 }

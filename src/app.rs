@@ -2914,6 +2914,9 @@ impl eframe::App for Darah {
                 });
             }
         }
+        if self.agent.wants_live_bridge() && !self.bridge.is_running() {
+            let _ = self.bridge.start("127.0.0.1:0", ctx.clone());
+        }
         if self.agent.open {
             let path_label = self
                 .file
