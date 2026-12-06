@@ -2703,10 +2703,10 @@ mod tests {
     fn codex_toml_and_claude_code_configs_merge_cleanly() -> Result<()> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let codex_cfg = dir.path().join("config.toml");
-        fs::write(&codex_cfg, "model = "o3"
+        fs::write(&codex_cfg, r#"model = "o3"
 [mcp_servers.other]
 command = "echo"
-")
+"#)
             .map_err(|e| e.to_string())?;
         McpClient::Codex.install_at(&codex_cfg, McpTarget::Bridge("127.0.0.1:27879"))?;
         let toml_val: toml::Value =
