@@ -93,6 +93,7 @@ impl Topic {
                 ("Escape", "Close Help or About. Text fields retain their usual editing shortcuts. On macOS, use Command for the Ctrl-based application shortcuts."),
             ],
             Self::Changes => &[
+                ("v0.7.9 · Maintenance release", "Maintenance release. See the release notes for details."),
                 ("v0.7.8 · Maintenance release", "Maintenance release. See the release notes for details."),
                 ("v0.7.7 · Readable downloads and copyable text", "Update downloads show megabytes instead of raw byte counts. Display text can be selected and copied from its context menu. Form fields offer Copy selection or Copy all text, and diagram menus can copy block, port, connection, and subsystem text."),
                 ("v0.7.6 · Maintenance release", "Maintenance release. See the release notes for details."),

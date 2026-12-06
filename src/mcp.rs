@@ -836,6 +836,12 @@ pub fn run_stdio(default_project: Option<PathBuf>) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn executable_path() -> String {
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(appimage);
+        if path.is_file() {
+            return path.canonicalize().unwrap_or(path).display().to_string();
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok().or(Some(p)))

@@ -118,9 +118,32 @@ fn package() -> Package {
     }
 }
 
+fn maps_has_executable(maps: &str, expected_path: &str) -> bool {
+    maps.lines().any(|line| {
+        let perms = line.split_whitespace().nth(1).unwrap_or("");
+        let mapped = line.find('/').map(|idx| line[idx..].trim());
+        perms.contains('x') && mapped == Some(expected_path)
+    })
+}
+
+fn running_inside_mount(mount: &Path) -> bool {
+    if env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .is_ok_and(|exe| exe.starts_with(mount))
+    {
+        return true;
+    }
+    let Ok(expected) = mount.join("usr/libexec/darah-eda").canonicalize() else {
+        return false;
+    };
+    let expected = expected.to_string_lossy();
+    fs::read_to_string("/proc/self/maps")
+        .is_ok_and(|maps| maps_has_executable(&maps, expected.as_ref()))
+}
+
 fn appimage_path() -> Result<PathBuf> {
     let mount = PathBuf::from(env::var_os("APPDIR").ok_or("Launch Darah from its AppImage to update it.")?).canonicalize()?;
-    if !env::current_exe()?.canonicalize()?.starts_with(mount) {
+    if !running_inside_mount(&mount) {
         return Err("Darah is running outside its AppImage mount.".into());
     }
     let path = PathBuf::from(env::var_os("APPIMAGE").ok_or("The AppImage path is missing.")?);
@@ -541,6 +564,15 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_loader_maps_check_detects_appimage_binary() {
+        let maps = "55a00000-55a10000 r-xp 00001000 00:34 42        /tmp/.mount_Darah123/usr/libexec/darah-eda
+                    7f000000-7f010000 r-xp 00000000 08:01 99        /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+";
+        assert!(maps_has_executable(maps, "/tmp/.mount_Darah123/usr/libexec/darah-eda"));
+        assert!(!maps_has_executable(maps, "/tmp/.mount_Other/usr/libexec/darah-eda"));
+    }
 
     #[test]
     fn download_progress_uses_readable_and_stable_units() {
