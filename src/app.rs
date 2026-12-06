@@ -2030,8 +2030,9 @@ impl Darah {
                     if ui.button(label).clicked() { self.open_interface(block, tab); ui.close_menu(); }
                 }
             });
-            if ui.selectable_label(self.agent.open, "Assistant").on_hover_text("Toggle in-app AI Assistant (Ctrl+Shift+A)").clicked() {
+            if ui.add(egui::Button::new("Assistant").selected(self.agent.open)).on_hover_text("Toggle in-app AI Assistant (Ctrl+Shift+A)").clicked() {
                 self.agent.open = !self.agent.open;
+                if self.agent.open { self.welcome = false; }
             }
             let mcp_label = if self.bridge.is_running() { "MCP ●" } else { "MCP" };
             if ui.button(mcp_label).on_hover_text("Live MCP bridge & external agent setup (Antigravity, Claude Code, Codex, Cursor…)").clicked() {
