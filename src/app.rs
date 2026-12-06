@@ -188,6 +188,7 @@ pub struct Darah {
     bridge: crate::agent::LiveBridge,
     bridge_addr_input: String,
     mcp_use_bridge: bool,
+    mcp_client: crate::mcp::McpClient,
 }
 
 impl Darah {
@@ -231,6 +232,7 @@ impl Darah {
             bridge: crate::agent::LiveBridge::default(),
             bridge_addr_input: crate::mcp::DEFAULT_BRIDGE_ADDR.into(),
             mcp_use_bridge: true,
+            mcp_client: crate::mcp::McpClient::Antigravity,
         };
         app.select(Selection::Project);
         if let Some(path) = path {
@@ -2032,7 +2034,7 @@ impl Darah {
                 self.agent.open = !self.agent.open;
             }
             let mcp_label = if self.bridge.is_running() { "MCP ●" } else { "MCP" };
-            if ui.button(mcp_label).on_hover_text("Live MCP bridge & Google Antigravity setup").clicked() {
+            if ui.button(mcp_label).on_hover_text("Live MCP bridge & external agent setup (Antigravity, Claude Code, Codex, Cursor…)").clicked() {
                 self.show_mcp = !self.show_mcp;
                 self.mcp_feedback = None;
             }
@@ -2642,20 +2644,35 @@ impl Darah {
             .addr()
             .map(str::to_owned)
             .unwrap_or_else(|| self.bridge_addr_input.clone());
-        let snippet = if self.mcp_use_bridge {
-            crate::mcp::antigravity_bridge_config_json(&active_addr)
+        let target = if self.mcp_use_bridge {
+            crate::mcp::McpTarget::Bridge(&active_addr)
         } else {
-            crate::mcp::antigravity_config_json(project_path.as_deref())
+            crate::mcp::McpTarget::File(project_path.as_deref())
         };
+        let snippet = self.mcp_client.config_snippet(target);
+        let cli_cmd = self.mcp_client.cli_command(target);
         egui::Window::new("AI Agent & MCP Bridge")
             .open(&mut open)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(580.0)
             .show(ctx, |ui| {
                 ui.copyable_label(
-                    "Connect Google Antigravity, Claude Code, Cursor, or Codex directly to this live Darah EDA window or to a .darah.toml file.",
+                    "Connect Google Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, or any MCP client.",
                 );
                 ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.copyable_label("Client:");
+                    egui::ComboBox::from_id_salt("mcp_client_picker")
+                        .selected_text(self.mcp_client.label())
+                        .show_ui(ui, |ui| {
+                            for client in crate::mcp::McpClient::ALL {
+                                if ui.selectable_value(&mut self.mcp_client, client, client.label()).changed() {
+                                    self.mcp_feedback = None;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.mcp_use_bridge, true, "Live Bridge (drive open window)");
                     ui.selectable_value(&mut self.mcp_use_bridge, false, "Headless File (edit .darah.toml)");
@@ -2693,9 +2710,20 @@ impl Darah {
                 } else {
                     ui.copyable_weak("No saved file open yet. Save this project to bind it directly, or use Live Bridge mode.");
                 }
+                if let Some(cmd) = &cli_cmd {
+                    ui.add_space(6.0);
+                    ui.copyable_strong(format!("{} CLI command", self.mcp_client.label()));
+                    let mut cmd_preview = cmd.clone();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cmd_preview)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                }
                 ui.add_space(6.0);
-                ui.copyable_strong("Antigravity mcp_config.json snippet");
-                egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
+                ui.copyable_strong(format!("{} config snippet", self.mcp_client.label()));
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                     let mut preview = snippet.clone();
                     ui.add(
                         egui::TextEdit::multiline(&mut preview)
@@ -2706,35 +2734,37 @@ impl Darah {
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Copy JSON").clicked() {
+                    if ui.button("Copy config").clicked() {
                         ctx.copy_text(snippet.clone());
-                        self.mcp_feedback = Some("Copied mcp_config.json snippet to clipboard.".into());
+                        self.mcp_feedback = Some(format!("Copied {} config snippet to clipboard.", self.mcp_client.label()));
                     }
-                    if action_button(ui, "Install to Antigravity Global Config") {
-                        let res = if self.mcp_use_bridge {
-                            crate::mcp::install_antigravity_global_bridge(&active_addr)
-                        } else {
-                            crate::mcp::install_antigravity_global(project_path.as_deref())
-                        };
-                        self.mcp_feedback = Some(match res {
-                            Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
+                    if let Some(cmd) = &cli_cmd {
+                        if ui.button("Copy CLI command").clicked() {
+                            ctx.copy_text(cmd.clone());
+                            self.mcp_feedback = Some(format!("Copied {} CLI command to clipboard.", self.mcp_client.label()));
+                        }
+                    }
+                    if self.mcp_client.global_config_path().is_some()
+                        && action_button(ui, &format!("Install to {} Global Config", self.mcp_client.label()))
+                    {
+                        self.mcp_feedback = Some(match self.mcp_client.install_global(target) {
+                            Ok(path) => format!("Updated {}. Restart or refresh MCP servers in {}.", path.display(), self.mcp_client.label()),
                             Err(err) => format!("Error: {err}"),
                         });
                     }
                     let workspace_dir = project_path.as_deref().and_then(Path::parent);
-                    if ui
-                        .add_enabled(workspace_dir.is_some(), egui::Button::new("Install to Project Workspace"))
-                        .on_hover_text("Writes .agents/mcp_config.json next to the active .darah.toml file")
-                        .clicked()
+                    let supports_workspace = workspace_dir
+                        .and_then(|dir| self.mcp_client.workspace_config_path(dir))
+                        .is_some();
+                    if supports_workspace
+                        && ui
+                            .button("Install to Project Workspace")
+                            .on_hover_text("Writes the workspace MCP config next to the active .darah.toml file")
+                            .clicked()
                     {
                         if let Some(dir) = workspace_dir {
-                            let res = if self.mcp_use_bridge {
-                                crate::mcp::install_workspace_bridge(dir, &active_addr)
-                            } else {
-                                crate::mcp::install_workspace_config(dir, project_path.as_deref())
-                            };
-                            self.mcp_feedback = Some(match res {
-                                Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
+                            self.mcp_feedback = Some(match self.mcp_client.install_workspace(dir, target) {
+                                Ok(path) => format!("Updated {}. Restart or refresh MCP servers in {}.", path.display(), self.mcp_client.label()),
                                 Err(err) => format!("Error: {err}"),
                             });
                         }
@@ -2919,6 +2949,21 @@ impl eframe::App for Darah {
                 if outcome.attach_selection_clicked {
                     if let Some(pill) = self.selection_context_pill() {
                         self.agent.attach_pill(pill);
+                    }
+                }
+                if outcome.attach_file_clicked {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Engineering & Media Files",
+                            &["pdf", "png", "jpg", "jpeg", "webp", "gif", "txt", "md", "csv", "json", "toml", "yaml", "yml", "xml", "net", "sch", "kicad_sch"],
+                        )
+                        .pick_files()
+                    {
+                        for path in paths {
+                            if let Err(err) = self.agent.attach_file(&path) {
+                                self.agent.push_error(err);
+                            }
+                        }
                     }
                 }
                 if outcome.open_mcp_setup_clicked {

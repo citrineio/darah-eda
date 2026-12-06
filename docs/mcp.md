@@ -1,52 +1,38 @@
-# AI Agent Integration (In-App Assistant, Live MCP Bridge & Google Antigravity)
+# AI Agent Integration (In-App Assistant & Multi-Client MCP)
 
 Darah EDA supports three SolidCraft-style ways to work with AI agents and models on `.darah.toml` designs:
 
 | Workflow | Best for | Setup |
 | --- | --- | --- |
-| **In-App Assistant (`Ctrl+Shift+A`)** | Interactive design inside Darah EDA with **Google Gemini**, **Anthropic Claude**, **OpenRouter**, **OpenAI**, **Ollama**, or **LM Studio** | Click **Assistant** in the toolbar (or press `Ctrl+Shift+A`) → **Settings** → pick a profile and set `$GEMINI_API_KEY` (or run Ollama locally). Supports **+ Selection** context pills, per-agent **Ask / Edits / All** approval policies, and **one undo step per assistant turn**. |
-| **Live Bridged MCP (`--connect`)** | Driving the open Darah EDA window live from **Google Antigravity**, Claude Code, Cursor, or Codex—even on an unsaved project | Click **MCP** in the toolbar → **Live Bridge** → **Start live bridge** (`127.0.0.1:27879`) → click **Install to Antigravity Global Config** or **Install to Project Workspace**. |
+| **In-App Assistant (`Ctrl+Shift+A`)** | Interactive design inside Darah EDA with **Google Gemini**, **Anthropic Claude**, **OpenRouter**, **OpenAI**, **Ollama**, or **LM Studio** | Click **Assistant** in the toolbar (or press `Ctrl+Shift+A`) → **Settings**. Supports **`+ Selection`** context pills, **`+ File`** uploads (datasheets, PDFs, images, text/CSV/netlists), **Ask / Edits / All** approval policies, and **one undo step per assistant turn**. |
+| **Live Bridged MCP (`--connect`)** | Driving the open Darah EDA window live from **Google Antigravity**, **Claude Code**, **Claude Desktop**, **OpenAI Codex CLI**, **Cursor**, **Windsurf**, or any MCP host—even on an unsaved project | Click **MCP** in the toolbar → **Live Bridge** → **Start live bridge** (`127.0.0.1:27879`) → choose your client and click **Install** or **Copy CLI command**. |
 | **Headless File MCP (`darah-eda mcp`)** | Editing `.darah.toml` files without a GUI window, or running automated review scripts and CI checks | `darah-eda mcp /path/to/design.darah.toml` (with automatic live reload if Darah EDA also has that file open). |
 
 ## 1. In-App Assistant (`Ctrl+Shift+A`)
 
 - Click **Assistant** in the top toolbar or press **`Ctrl+Shift+A`**.
 - Choose a saved endpoint profile (**Google Gemini**, **OpenRouter**, **Anthropic Claude**, **Local Ollama**, **Local LM Studio**, or add your own). Profiles are stored in `~/.config/darah-eda/agents.toml` (use `$ENV_VAR` references such as `$GEMINI_API_KEY` so secrets stay out of config files).
-- **Selection context pills**: Select any block, port, wire, subsystem, or design-check finding and click **`+ Selection`** to attach its structured model data to your prompt.
+- **Selection context pills (`+ Selection`)**: Select any block, port, wire, subsystem, or design-check finding and click **`+ Selection`** to attach its structured model data to your prompt.
+- **File & datasheet uploads (`+ File`)**: Attach PDF datasheets, schematic/pinout images (PNG, JPEG, WebP, GIF), or text/CSV/JSON/TOML/netlist files directly to your message. Images and PDFs are sent as native multimodal attachments (and text files are included inline).
 - **Approval policy**:
   - **Ask** — prompts for approval before every mutating tool call (reads always run automatically).
   - **Edits** — auto-approves reads and edits, asks before destructive deletes.
   - **All** — auto-approves all tool calls.
 - **Grouped undo**: All edits made during a single assistant turn collapse into one `Ctrl+Z` undo step.
 
-## 2. Live Bridged MCP for Google Antigravity
+## 2. Connecting External MCP Clients
 
-1. Open Darah EDA and click **MCP** in the toolbar.
-2. In **Live Bridge** mode, click **Start live bridge** (defaults to `127.0.0.1:27879`).
-3. Click **Install to Antigravity Global Config** (`~/.gemini/config/mcp_config.json`) or **Install to Project Workspace** (`.agents/mcp_config.json`):
+Click **MCP** in the Darah EDA toolbar, choose **Live Bridge** (`127.0.0.1:27879`) or **Headless File**, and select your client:
 
-```json
-{
-  "mcpServers": {
-    "darah-eda": {
-      "command": "/path/to/darah-eda",
-      "args": ["mcp", "--connect", "127.0.0.1:27879"]
-    }
-  }
-}
-```
-
-4. In Google Antigravity, open **MCP Servers → Refresh** (or run `/mcp` in Antigravity CLI). Every tool call executes directly against the live open canvas in Darah EDA with full undo support.
-
-## 3. Headless File MCP
-
-```bash
-# Install globally for Google Antigravity (~/.gemini/config/mcp_config.json)
-darah-eda mcp-config --antigravity /path/to/your-design.darah.toml
-
-# Or install workspace-scoped (.agents/mcp_config.json)
-darah-eda mcp-config --workspace /path/to/repo /path/to/your-design.darah.toml
-```
+| Client | Global config | Workspace config | CLI shortcut |
+| --- | --- | --- | --- |
+| **Google Antigravity** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` | `darah-eda mcp-config --client antigravity --global` |
+| **Claude Code** | `~/.claude.json` | `.mcp.json` | `claude mcp add darah-eda -- /path/to/darah-eda mcp --connect 127.0.0.1:27879` |
+| **Claude Desktop** | `~/.config/Claude/claude_desktop_config.json` (Linux) | — | `darah-eda mcp-config --client claude-desktop --global` |
+| **OpenAI Codex CLI** | `~/.codex/config.toml` | — | `codex mcp add darah-eda -- /path/to/darah-eda mcp --connect 127.0.0.1:27879` |
+| **Cursor** | `~/.cursor/mcp.json` | `.cursor/mcp.json` | `darah-eda mcp-config --client cursor --global` |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | — | `darah-eda mcp-config --client windsurf --global` |
+| **Other MCP hosts** | Standard `mcpServers` JSON | — | `darah-eda mcp-config --client generic --print` |
 
 ## Available MCP tools
 

@@ -366,7 +366,19 @@ def prepare_release_notes(source, version):
     if version in headings and headings[0] != version:
         raise RuntimeError("The requested version is not the newest What's new entry; no version files were changed.")
     notes = source / f'docs/releases/{version}.md'
-    if version == '0.7.4':
+    if notes.is_file():
+        lines = [line.strip() for line in notes.read_text().splitlines() if line.strip()]
+        # Skip the leading "Darah EDA vX.Y.Z" header line if present.
+        if lines and lines[0].lower().startswith('darah eda v'):
+            lines = lines[1:]
+        if lines and not lines[0].startswith('- '):
+            title = lines[0].lstrip('#').strip()
+            body_lines = lines[1:]
+        else:
+            title = f'Darah EDA v{version}'
+            body_lines = lines
+        body = ' '.join(line.lstrip('- ').strip() for line in body_lines) or f'Release v{version}. See the release notes for details.'
+    elif version == '0.7.4':
         title = 'Portable Linux AppImage'
         body = ('AppImage builds include a private glibc runtime and its matching loader, '
                 'windowing libraries, and the PNG/PDF renderer. The bundled runtime supports '

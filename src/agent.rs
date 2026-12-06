@@ -363,6 +363,127 @@ pub struct ContextPill {
     pub payload: Value,
 }
 
+const MAX_BINARY_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+const MAX_TEXT_ATTACHMENT_BYTES: usize = 200 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum AttachmentKind {
+    Image { mime: String, base64: String },
+    Pdf { base64: String, extracted_text: Option<String> },
+    Text { content: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct FileAttachment {
+    pub name: String,
+    pub kind: AttachmentKind,
+}
+
+impl FileAttachment {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if let Some(mime) = match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            "gif" => Some("image/gif"),
+            _ => None,
+        } {
+            if bytes.len() > MAX_BINARY_ATTACHMENT_BYTES {
+                return Err(format!("{name} exceeds the 15 MB attachment limit."));
+            }
+            return Ok(Self {
+                name,
+                kind: AttachmentKind::Image {
+                    mime: mime.into(),
+                    base64: base64_encode(&bytes),
+                },
+            });
+        }
+
+        if ext == "pdf" {
+            if bytes.len() > MAX_BINARY_ATTACHMENT_BYTES {
+                return Err(format!("{name} exceeds the 15 MB PDF attachment limit."));
+            }
+            let extracted_text = Command::new("pdftotext")
+                .arg(path)
+                .arg("-")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.len() > MAX_TEXT_ATTACHMENT_BYTES {
+                        let clipped: String = s.chars().take(MAX_TEXT_ATTACHMENT_BYTES / 2).collect();
+                        format!("{clipped}
+… [truncated]")
+                    } else {
+                        s
+                    }
+                });
+            return Ok(Self {
+                name,
+                kind: AttachmentKind::Pdf {
+                    base64: base64_encode(&bytes),
+                    extracted_text,
+                },
+            });
+        }
+
+        if bytes.len() > MAX_TEXT_ATTACHMENT_BYTES {
+            return Err(format!("{name} exceeds the 200 KB text attachment limit."));
+        }
+        let content = String::from_utf8(bytes)
+            .map_err(|_| format!("{name} is not a supported image, PDF, or UTF-8 text file."))?;
+        Ok(Self { name, kind: AttachmentKind::Text { content } })
+    }
+
+    fn pill_label(&self) -> String {
+        match self.kind {
+            AttachmentKind::Image { .. } => format!("Image: {}", self.name),
+            AttachmentKind::Pdf { .. } => format!("PDF: {}", self.name),
+            AttachmentKind::Text { .. } => format!("File: {}", self.name),
+        }
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 enum ChatItem {
     User { text: String, pills: Vec<String> },
@@ -380,7 +501,7 @@ struct PendingToolCall {
 
 #[derive(Clone, Debug)]
 enum HistoryMessage {
-    User(String),
+    User { text: String, attachments: Vec<FileAttachment> },
     Assistant { text: String, tool_calls: Vec<PendingToolCall> },
     ToolResult { call_id: String, content: String, is_error: bool },
 }
@@ -399,6 +520,7 @@ pub struct AgentPanel {
     history: Vec<HistoryMessage>,
     input: String,
     pills: Vec<ContextPill>,
+    attachments: Vec<FileAttachment>,
     pending_calls: VecDeque<PendingToolCall>,
     auto_approve_turn: bool,
     rounds_used: usize,
@@ -418,6 +540,7 @@ impl Default for AgentPanel {
             history: Vec::new(),
             input: String::new(),
             pills: Vec::new(),
+            attachments: Vec::new(),
             pending_calls: VecDeque::new(),
             auto_approve_turn: false,
             rounds_used: 0,
@@ -433,6 +556,7 @@ pub struct AgentFrameOutcome {
     pub undo_snapshot: Option<Project>,
     pub mutated: bool,
     pub attach_selection_clicked: bool,
+    pub attach_file_clicked: bool,
     pub open_mcp_setup_clicked: bool,
 }
 
@@ -441,6 +565,18 @@ impl AgentPanel {
         if !self.pills.iter().any(|existing| existing.label == pill.label) {
             self.pills.push(pill);
         }
+    }
+
+    pub fn attach_file(&mut self, path: &Path) -> Result<()> {
+        let file = FileAttachment::from_path(path)?;
+        if !self.attachments.iter().any(|existing| existing.name == file.name) {
+            self.attachments.push(file);
+        }
+        Ok(())
+    }
+
+    pub fn push_error(&mut self, message: String) {
+        self.items.push(ChatItem::Error { text: message });
     }
 
     pub fn is_busy(&self) -> bool {
@@ -471,6 +607,7 @@ impl AgentPanel {
             undo_snapshot: None,
             mutated: false,
             attach_selection_clicked: false,
+            attach_file_clicked: false,
             open_mcp_setup_clicked: false,
         };
 
@@ -694,20 +831,32 @@ impl AgentPanel {
                 });
         }
 
-        // 6. Context pills + prompt composer
+        // 6. Context pills + file uploads + prompt composer
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("+ Selection").on_hover_text("Attach the selected block, port, wire, or check").clicked() {
                 outcome.attach_selection_clicked = true;
             }
-            let mut remove_idx = None;
+            if ui.small_button("+ File").on_hover_text("Upload a datasheet (PDF), image (PNG/JPG/WebP), CSV, netlist, or text file").clicked() {
+                outcome.attach_file_clicked = true;
+            }
+            let mut remove_pill = None;
             for (idx, pill) in self.pills.iter().enumerate() {
                 if ui.small_button(format!("{} ×", pill.label)).clicked() {
-                    remove_idx = Some(idx);
+                    remove_pill = Some(idx);
                 }
             }
-            if let Some(idx) = remove_idx {
+            if let Some(idx) = remove_pill {
                 self.pills.remove(idx);
+            }
+            let mut remove_file = None;
+            for (idx, file) in self.attachments.iter().enumerate() {
+                if ui.small_button(format!("{} ×", file.pill_label())).clicked() {
+                    remove_file = Some(idx);
+                }
+            }
+            if let Some(idx) = remove_file {
+                self.attachments.remove(idx);
             }
         });
 
@@ -805,8 +954,10 @@ impl AgentPanel {
         }
         self.input.clear();
         let pills = std::mem::take(&mut self.pills);
-        let pill_labels: Vec<String> = pills.iter().map(|p| p.label.clone()).collect();
-        self.items.push(ChatItem::User { text: user_text.clone(), pills: pill_labels });
+        let attachments = std::mem::take(&mut self.attachments);
+        let mut labels: Vec<String> = pills.iter().map(|p| p.label.clone()).collect();
+        labels.extend(attachments.iter().map(FileAttachment::pill_label));
+        self.items.push(ChatItem::User { text: user_text.clone(), pills: labels });
 
         let full_prompt = if pills.is_empty() {
             user_text
@@ -821,7 +972,7 @@ impl AgentPanel {
             )
         };
 
-        self.history.push(HistoryMessage::User(full_prompt));
+        self.history.push(HistoryMessage::User { text: full_prompt, attachments });
         self.turn_snapshot = Some(project.clone());
         self.turn_mutated = false;
         self.auto_approve_turn = false;
@@ -938,7 +1089,46 @@ fn build_openai_payload(model: &str, history: &[HistoryMessage]) -> Value {
     let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
     for msg in history {
         match msg {
-            HistoryMessage::User(text) => messages.push(json!({ "role": "user", "content": text })),
+            HistoryMessage::User { text, attachments } => {
+                if attachments.is_empty() {
+                    messages.push(json!({ "role": "user", "content": text }));
+                } else {
+                    let mut parts = vec![json!({ "type": "text", "text": text })];
+                    for att in attachments {
+                        match &att.kind {
+                            AttachmentKind::Image { mime, base64 } => {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": format!("data:{mime};base64,{base64}") }
+                                }));
+                            }
+                            AttachmentKind::Pdf { base64, extracted_text } => {
+                                if let Some(extracted) = extracted_text {
+                                    parts.push(json!({
+                                        "type": "text",
+                                        "text": format!("Attached PDF '{}' (extracted text):\n{extracted}", att.name)
+                                    }));
+                                } else {
+                                    parts.push(json!({
+                                        "type": "file",
+                                        "file": {
+                                            "filename": att.name,
+                                            "file_data": format!("data:application/pdf;base64,{base64}")
+                                        }
+                                    }));
+                                }
+                            }
+                            AttachmentKind::Text { content } => {
+                                parts.push(json!({
+                                    "type": "text",
+                                    "text": format!("Attached file '{}':\n```\n{content}\n```", att.name)
+                                }));
+                            }
+                        }
+                    }
+                    messages.push(json!({ "role": "user", "content": parts }));
+                }
+            }
             HistoryMessage::Assistant { text, tool_calls } => {
                 if tool_calls.is_empty() {
                     messages.push(json!({ "role": "assistant", "content": text }));
@@ -1041,8 +1231,43 @@ fn build_anthropic_payload(model: &str, history: &[HistoryMessage]) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     for msg in history {
         match msg {
-            HistoryMessage::User(text) => {
-                messages.push(json!({ "role": "user", "content": text }));
+            HistoryMessage::User { text, attachments } => {
+                if attachments.is_empty() {
+                    messages.push(json!({ "role": "user", "content": text }));
+                } else {
+                    let mut blocks = vec![json!({ "type": "text", "text": text })];
+                    for att in attachments {
+                        match &att.kind {
+                            AttachmentKind::Image { mime, base64 } => {
+                                blocks.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime,
+                                        "data": base64
+                                    }
+                                }));
+                            }
+                            AttachmentKind::Pdf { base64, .. } => {
+                                blocks.push(json!({
+                                    "type": "document",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "application/pdf",
+                                        "data": base64
+                                    }
+                                }));
+                            }
+                            AttachmentKind::Text { content } => {
+                                blocks.push(json!({
+                                    "type": "text",
+                                    "text": format!("Attached file '{}':\n```\n{content}\n```", att.name)
+                                }));
+                            }
+                        }
+                    }
+                    messages.push(json!({ "role": "user", "content": blocks }));
+                }
             }
             HistoryMessage::Assistant { text, tool_calls } => {
                 let mut blocks = Vec::new();
@@ -1286,5 +1511,40 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reply.expect("reply")).unwrap();
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["result"]["isError"], Value::Null);
+    }
+
+    #[test]
+    fn base64_and_multimodal_attachments_serialize_for_both_providers() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"Darah"), "RGFyYWg=");
+
+        let history = vec![HistoryMessage::User {
+            text: "Inspect this pinout".into(),
+            attachments: vec![
+                FileAttachment {
+                    name: "pinout.png".into(),
+                    kind: AttachmentKind::Image { mime: "image/png".into(), base64: "AAAA".into() },
+                },
+                FileAttachment {
+                    name: "spec.pdf".into(),
+                    kind: AttachmentKind::Pdf { base64: "JVBERg==".into(), extracted_text: None },
+                },
+            ],
+        }];
+
+        let openai = build_openai_payload("gemini-2.5-flash", &history);
+        let parts = openai["messages"][1]["content"].as_array().expect("multimodal array");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "file");
+
+        let anthropic = build_anthropic_payload("claude-sonnet-4-20250514", &history);
+        let blocks = anthropic["messages"][0]["content"].as_array().expect("anthropic blocks");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[2]["type"], "document");
     }
 }

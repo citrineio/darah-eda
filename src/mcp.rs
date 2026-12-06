@@ -849,70 +849,227 @@ pub fn executable_path() -> String {
         .unwrap_or_else(|| "darah-eda".into())
 }
 
-pub fn antigravity_server_entry(project: Option<&Path>) -> Value {
-    let mut args = vec![Value::String("mcp".into())];
-    if let Some(path) = project {
-        args.push(Value::String(path.display().to_string()));
-    }
-    json!({
-        "command": executable_path(),
-        "args": args
-    })
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpClient {
+    #[default]
+    Antigravity,
+    ClaudeCode,
+    ClaudeDesktop,
+    Codex,
+    Cursor,
+    Windsurf,
+    Generic,
 }
 
-pub fn antigravity_config_json(project: Option<&Path>) -> String {
-    let doc = json!({
-        "mcpServers": {
-            "darah-eda": antigravity_server_entry(project)
+#[derive(Clone, Copy, Debug)]
+pub enum McpTarget<'a> {
+    Bridge(&'a str),
+    File(Option<&'a Path>),
+}
+
+impl McpClient {
+    pub const ALL: [Self; 7] = [
+        Self::Antigravity,
+        Self::ClaudeCode,
+        Self::ClaudeDesktop,
+        Self::Codex,
+        Self::Cursor,
+        Self::Windsurf,
+        Self::Generic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Google Antigravity",
+            Self::ClaudeCode => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Codex => "OpenAI Codex CLI",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::Generic => "Other (Generic MCP JSON)",
         }
-    });
-    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn from_cli_name(name: &str) -> Result<Self> {
+        match name.to_lowercase().as_str() {
+            "antigravity" | "google-antigravity" => Ok(Self::Antigravity),
+            "claude-code" | "claudecode" | "claude" => Ok(Self::ClaudeCode),
+            "claude-desktop" | "claudedesktop" => Ok(Self::ClaudeDesktop),
+            "codex" | "openai-codex" => Ok(Self::Codex),
+            "cursor" => Ok(Self::Cursor),
+            "windsurf" => Ok(Self::Windsurf),
+            "generic" | "other" => Ok(Self::Generic),
+            other => Err(format!(
+                "Unknown MCP client '{other}'. Expected: antigravity, claude-code, claude-desktop, codex, cursor, windsurf, or generic."
+            )),
+        }
+    }
+
+    pub fn args_for(target: McpTarget<'_>) -> Vec<String> {
+        match target {
+            McpTarget::Bridge(addr) => vec!["mcp".into(), "--connect".into(), addr.to_owned()],
+            McpTarget::File(Some(path)) => vec!["mcp".into(), path.display().to_string()],
+            McpTarget::File(None) => vec!["mcp".into()],
+        }
+    }
+
+    fn json_entry(target: McpTarget<'_>) -> Value {
+        json!({
+            "command": executable_path(),
+            "args": Self::args_for(target)
+        })
+    }
+
+    pub fn config_snippet(self, target: McpTarget<'_>) -> String {
+        if self == Self::Codex {
+            let cmd = executable_path();
+            let args = Self::args_for(target);
+            let mut tbl = toml::map::Map::new();
+            tbl.insert("command".into(), toml::Value::String(cmd));
+            tbl.insert(
+                "args".into(),
+                toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
+            );
+            let mut servers = toml::map::Map::new();
+            servers.insert("darah-eda".into(), toml::Value::Table(tbl));
+            let mut root = toml::map::Map::new();
+            root.insert("mcp_servers".into(), toml::Value::Table(servers));
+            return toml::to_string_pretty(&toml::Value::Table(root)).unwrap_or_default();
+        }
+        let doc = json!({
+            "mcpServers": {
+                "darah-eda": Self::json_entry(target)
+            }
+        });
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn cli_command(self, target: McpTarget<'_>) -> Option<String> {
+        let prefix = match self {
+            Self::ClaudeCode => "claude mcp add darah-eda --",
+            Self::Codex => "codex mcp add darah-eda --",
+            _ => return None,
+        };
+        let mut parts = vec![shell_quote(&executable_path())];
+        for arg in Self::args_for(target) {
+            parts.push(shell_quote(&arg));
+        }
+        Some(format!("{prefix} {}", parts.join(" ")))
+    }
+
+    pub fn global_config_path(self) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)?;
+        match self {
+            Self::Antigravity => Some(home.join(".gemini").join("config").join("mcp_config.json")),
+            Self::ClaudeCode => Some(home.join(".claude.json")),
+            Self::ClaudeDesktop => {
+                if cfg!(target_os = "windows") {
+                    std::env::var_os("APPDATA")
+                        .map(PathBuf::from)
+                        .map(|d| d.join("Claude").join("claude_desktop_config.json"))
+                } else if cfg!(target_os = "macos") {
+                    Some(
+                        home.join("Library")
+                            .join("Application Support")
+                            .join("Claude")
+                            .join("claude_desktop_config.json"),
+                    )
+                } else {
+                    Some(home.join(".config").join("Claude").join("claude_desktop_config.json"))
+                }
+            }
+            Self::Codex => Some(home.join(".codex").join("config.toml")),
+            Self::Cursor => Some(home.join(".cursor").join("mcp.json")),
+            Self::Windsurf => Some(home.join(".codeium").join("windsurf").join("mcp_config.json")),
+            Self::Generic => None,
+        }
+    }
+
+    pub fn workspace_config_path(self, workspace_dir: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Antigravity => Some(workspace_dir.join(".agents").join("mcp_config.json")),
+            Self::ClaudeCode => Some(workspace_dir.join(".mcp.json")),
+            Self::Cursor => Some(workspace_dir.join(".cursor").join("mcp.json")),
+            Self::ClaudeDesktop | Self::Codex | Self::Windsurf | Self::Generic => None,
+        }
+    }
+
+    pub fn install_global(self, target: McpTarget<'_>) -> Result<PathBuf> {
+        let path = self.global_config_path().ok_or_else(|| {
+            format!("{} has no fixed global config path; copy the JSON snippet instead.", self.label())
+        })?;
+        self.install_at(&path, target)
+    }
+
+    pub fn install_workspace(self, workspace_dir: &Path, target: McpTarget<'_>) -> Result<PathBuf> {
+        let path = self.workspace_config_path(workspace_dir).ok_or_else(|| {
+            format!("{} does not use a workspace-scoped MCP file; use Global Config instead.", self.label())
+        })?;
+        self.install_at(&path, target)
+    }
+
+    pub fn install_at(self, config_path: &Path, target: McpTarget<'_>) -> Result<PathBuf> {
+        if self == Self::Codex {
+            return install_codex_toml(config_path, target);
+        }
+        install_mcp_entry(config_path, Self::json_entry(target))
+    }
 }
 
-pub fn antigravity_global_config_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    Some(home.join(".gemini").join("config").join("mcp_config.json"))
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._:-".contains(c)) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
-pub fn install_mcp_config(config_path: &Path, project: Option<&Path>) -> Result<PathBuf> {
+fn install_codex_toml(config_path: &Path, target: McpTarget<'_>) -> Result<PathBuf> {
     let mut root = if config_path.exists() {
         let text = fs::read_to_string(config_path)
             .map_err(|e| format!("Cannot read {}: {e}", config_path.display()))?;
         if text.trim().is_empty() {
-            json!({})
+            toml::Value::Table(toml::map::Map::new())
         } else {
-            serde_json::from_str::<Value>(&text)
-                .map_err(|e| format!("Existing {} is not valid JSON: {e}", config_path.display()))?
+            toml::from_str::<toml::Value>(&text)
+                .map_err(|e| format!("Existing {} is not valid TOML: {e}", config_path.display()))?
         }
     } else {
-        json!({})
+        toml::Value::Table(toml::map::Map::new())
     };
-
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| format!("{} must contain a top-level JSON object.", config_path.display()))?;
-    let servers = obj
-        .entry("mcpServers".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| format!("'mcpServers' in {} must be a JSON object.", config_path.display()))?;
-    servers.insert("darah-eda".into(), antigravity_server_entry(project));
+    let table = root
+        .as_table_mut()
+        .ok_or_else(|| format!("{} must contain a TOML table.", config_path.display()))?;
+    let servers = table
+        .entry("mcp_servers".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+        .ok_or_else(|| format!("'mcp_servers' in {} must be a TOML table.", config_path.display()))?;
+    let mut entry = toml::map::Map::new();
+    entry.insert("command".into(), toml::Value::String(executable_path()));
+    entry.insert(
+        "args".into(),
+        toml::Value::Array(
+            McpClient::args_for(target)
+                .into_iter()
+                .map(toml::Value::String)
+                .collect(),
+        ),
+    );
+    servers.insert("darah-eda".into(), toml::Value::Table(entry));
 
     let parent = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
-    let encoded = serde_json::to_string_pretty(&root)
-        .map_err(|e| format!("Cannot encode JSON: {e}"))?;
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    let encoded = toml::to_string_pretty(&root).map_err(|e| format!("Cannot encode TOML: {e}"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("Cannot stage {}: {e}", config_path.display()))?;
     staged
         .write_all(encoded.as_bytes())
-        .and_then(|_| staged.write_all(b"\n"))
         .and_then(|_| staged.as_file().sync_all())
         .map_err(|e| format!("Cannot write {}: {e}", config_path.display()))?;
     staged
@@ -921,27 +1078,32 @@ pub fn install_mcp_config(config_path: &Path, project: Option<&Path>) -> Result<
     Ok(config_path.to_path_buf())
 }
 
-pub fn install_antigravity_global(project: Option<&Path>) -> Result<PathBuf> {
-    let path = antigravity_global_config_path()
-        .ok_or("Cannot determine user home directory for ~/.gemini/config/mcp_config.json.")?;
-    install_mcp_config(&path, project)
-}
-
-pub fn install_workspace_config(workspace_dir: &Path, project: Option<&Path>) -> Result<PathBuf> {
-    let path = workspace_dir.join(".agents").join("mcp_config.json");
-    install_mcp_config(&path, project)
-}
-
 pub fn run_config_cli(args: &[OsString]) -> Result<()> {
+    let mut client = McpClient::Antigravity;
     let mut install_global = false;
     let mut workspace: Option<PathBuf> = None;
     let mut project: Option<PathBuf> = None;
+    let mut connect_addr: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy();
         match arg.as_ref() {
-            "--antigravity" | "--global" => install_global = true,
+            "--antigravity" => {
+                client = McpClient::Antigravity;
+                install_global = true;
+            }
+            "--global" => install_global = true,
+            "--client" => {
+                i += 1;
+                let name = args.get(i).ok_or("--client requires a client name.")?.to_string_lossy();
+                client = McpClient::from_cli_name(&name)?;
+            }
+            "--connect" => {
+                i += 1;
+                let addr = args.get(i).ok_or("--connect requires a host:port address.")?.to_string_lossy();
+                connect_addr = Some(addr.into_owned());
+            }
             "--workspace" => {
                 i += 1;
                 let dir = args.get(i).ok_or("--workspace requires a directory path.")?;
@@ -950,7 +1112,7 @@ pub fn run_config_cli(args: &[OsString]) -> Result<()> {
             "--print" => {}
             "--help" | "-h" => {
                 println!(
-                    "Usage: darah-eda mcp-config [--antigravity | --workspace <dir> | --print] [project.darah.toml]"
+                    "Usage: darah-eda mcp-config [--client antigravity|claude-code|claude-desktop|codex|cursor|windsurf|generic] [--global | --workspace <dir> | --print] [--connect <host:port> | project.darah.toml]"
                 );
                 return Ok(());
             }
@@ -963,20 +1125,25 @@ pub fn run_config_cli(args: &[OsString]) -> Result<()> {
         Some(p) => Some(p.canonicalize().unwrap_or(p)),
         None => None,
     };
+    let target = match connect_addr.as_deref() {
+        Some(addr) => McpTarget::Bridge(addr),
+        None => McpTarget::File(canonical_project.as_deref()),
+    };
 
     if install_global {
-        let written = install_antigravity_global(canonical_project.as_deref())?;
-        println!("Installed Darah EDA MCP server in {}", written.display());
+        let written = client.install_global(target)?;
+        println!("Installed Darah EDA MCP server for {} in {}", client.label(), written.display());
     } else if let Some(dir) = workspace {
-        let written = install_workspace_config(&dir, canonical_project.as_deref())?;
-        println!("Installed Darah EDA MCP server in {}", written.display());
+        let written = client.install_workspace(&dir, target)?;
+        println!("Installed Darah EDA MCP server for {} in {}", client.label(), written.display());
     } else {
-        println!("{}", antigravity_config_json(canonical_project.as_deref()));
+        println!("{}", client.config_snippet(target));
+        if let Some(cmd) = client.cli_command(target) {
+            println!("\n# CLI command for {}:\n{cmd}", client.label());
+        }
     }
     Ok(())
 }
-
-
 // ---------------------------------------------------------------------------
 // In-Memory Tool Execution (Shared by In-App Assistant & Live MCP Bridge)
 // ---------------------------------------------------------------------------
@@ -1617,22 +1784,6 @@ pub fn run_stdio_bridge(addr: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn antigravity_bridge_entry(addr: &str) -> Value {
-    json!({
-        "command": executable_path(),
-        "args": ["mcp", "--connect", addr]
-    })
-}
-
-pub fn antigravity_bridge_config_json(addr: &str) -> String {
-    let doc = json!({
-        "mcpServers": {
-            "darah-eda": antigravity_bridge_entry(addr)
-        }
-    });
-    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
-}
-
 pub fn install_mcp_entry(config_path: &Path, entry: Value) -> Result<PathBuf> {
     let mut root = if config_path.exists() {
         let text = fs::read_to_string(config_path)
@@ -1676,17 +1827,6 @@ pub fn install_mcp_entry(config_path: &Path, entry: Value) -> Result<PathBuf> {
         .persist(config_path)
         .map_err(|e| format!("Cannot save {}: {}", config_path.display(), e.error))?;
     Ok(config_path.to_path_buf())
-}
-
-pub fn install_antigravity_global_bridge(addr: &str) -> Result<PathBuf> {
-    let path = antigravity_global_config_path()
-        .ok_or("Cannot determine user home directory for ~/.gemini/config/mcp_config.json.")?;
-    install_mcp_entry(&path, antigravity_bridge_entry(addr))
-}
-
-pub fn install_workspace_bridge(workspace_dir: &Path, addr: &str) -> Result<PathBuf> {
-    let path = workspace_dir.join(".agents").join("mcp_config.json");
-    install_mcp_entry(&path, antigravity_bridge_entry(addr))
 }
 
 // ---------------------------------------------------------------------------
@@ -2546,7 +2686,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
 
         let sample = dir.path().join("board.darah.toml");
-        install_workspace_config(dir.path(), Some(&sample))?;
+        McpClient::Antigravity.install_workspace(dir.path(), McpTarget::File(Some(&sample)))?;
 
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&config_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -2556,6 +2696,36 @@ mod tests {
             parsed["mcpServers"]["darah-eda"]["args"][1],
             sample.display().to_string()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_toml_and_claude_code_configs_merge_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let codex_cfg = dir.path().join("config.toml");
+        fs::write(&codex_cfg, "model = "o3"
+[mcp_servers.other]
+command = "echo"
+")
+            .map_err(|e| e.to_string())?;
+        McpClient::Codex.install_at(&codex_cfg, McpTarget::Bridge("127.0.0.1:27879"))?;
+        let toml_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&codex_cfg).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(toml_val["model"].as_str(), Some("o3"));
+        assert!(toml_val["mcp_servers"]["other"].is_table());
+        assert_eq!(
+            toml_val["mcp_servers"]["darah-eda"]["args"][1].as_str(),
+            Some("--connect")
+        );
+
+        let claude_path = McpClient::ClaudeCode
+            .install_workspace(dir.path(), McpTarget::Bridge("127.0.0.1:27879"))?;
+        assert!(claude_path.ends_with(".mcp.json"));
+        let cli = McpClient::ClaudeCode
+            .cli_command(McpTarget::Bridge("127.0.0.1:27879"))
+            .expect("claude CLI command");
+        assert!(cli.starts_with("claude mcp add darah-eda -- "));
         Ok(())
     }
 }
