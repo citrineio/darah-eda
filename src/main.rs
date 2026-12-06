@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod app;
 mod diagram;
 mod electrical;
@@ -35,15 +36,23 @@ fn main() -> eframe::Result<()> {
     if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
         if matches!(first, "mcp" | "--mcp") {
             let mut project = None;
+            let mut connect_addr = None;
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 if arg.to_str() == Some("--file") {
                     project = rest.next().map(std::path::PathBuf::from);
+                } else if arg.to_str() == Some("--connect") {
+                    connect_addr = rest.next().and_then(|v| v.to_str().map(str::to_owned));
                 } else {
                     project = Some(std::path::PathBuf::from(arg));
                 }
             }
-            if let Err(err) = mcp::run_stdio(project) {
+            let result = if let Some(addr) = connect_addr {
+                mcp::run_stdio_bridge(&addr)
+            } else {
+                mcp::run_stdio(project)
+            };
+            if let Err(err) = result {
                 eprintln!("Darah MCP server error: {err}");
                 std::process::exit(1);
             }

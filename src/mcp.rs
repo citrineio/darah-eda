@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
 };
 
@@ -967,6 +968,719 @@ pub fn run_config_cli(args: &[OsString]) -> Result<()> {
         println!("{}", antigravity_config_json(canonical_project.as_deref()));
     }
     Ok(())
+}
+
+
+// ---------------------------------------------------------------------------
+// In-Memory Tool Execution (Shared by In-App Assistant & Live MCP Bridge)
+// ---------------------------------------------------------------------------
+
+pub(crate) const DEFAULT_BRIDGE_ADDR: &str = "127.0.0.1:27879";
+
+pub(crate) fn tool_is_mutating(name: &str) -> bool {
+    !matches!(
+        name,
+        "get_project_summary" | "run_design_review" | "get_power_report" | "validate_project" | "open_project"
+    )
+}
+
+pub(crate) fn tool_is_destructive(name: &str) -> bool {
+    matches!(
+        name,
+        "remove_blocks"
+            | "remove_port"
+            | "disconnect_binding"
+            | "remove_mode"
+            | "remove_subsystem"
+            | "remove_spec_entry"
+    )
+}
+
+pub(crate) fn in_app_tool_definitions() -> Vec<Value> {
+    let Value::Array(items) = tool_definitions() else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool.get("name").and_then(Value::as_str),
+                Some("open_project" | "create_project")
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn execute_tool_in_memory(
+    project: &mut Project,
+    path_label: &str,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, bool)> {
+    // Reuse the validated file-backed logic on a temporary file only if needed? No — execute directly
+    // on a cloned Project so mutations are 100% atomic and zero disk I/O occurs during in-app edits!
+    let label_path = PathBuf::from(path_label);
+    match name {
+        "get_project_summary" => Ok((project_summary_json(project, &label_path), false)),
+        "validate_project" => {
+            project.validate()?;
+            Ok((
+                json!({
+                    "valid": true,
+                    "path": path_label,
+                    "schema_version": project.schema_version,
+                    "review_counts": review_counts(&review::evaluate(project, None))
+                }),
+                false,
+            ))
+        }
+        "run_design_review" => {
+            let mode_id = opt_u32(args, "mode_id")?;
+            let mode = match mode_id {
+                Some(id) => Some(project.mode(id).ok_or("Operating mode not found.")?),
+                None => None,
+            };
+            let scope = opt_u32(args, "scope_subsystem_id")?;
+            if let Some(id) = scope {
+                if project.subsystem(id).is_none() {
+                    return Err("Subsystem not found.".into());
+                }
+            }
+            let status_filter = opt_str(args, "status_filter");
+            let include_markdown = opt_bool(args, "include_markdown").unwrap_or(false);
+            let all_findings = review::evaluate(project, mode);
+            let scoped: Vec<&Finding> = all_findings
+                .iter()
+                .filter(|f| project.finding_in_scope(f, scope))
+                .collect();
+            let counts = review_counts_refs(&scoped);
+            let filtered: Vec<Value> = scoped
+                .iter()
+                .copied()
+                .filter(|f| match status_filter {
+                    None | Some("all") => true,
+                    Some("fail") => f.status == Status::Fail,
+                    Some("open") => f.status == Status::Open,
+                    Some("warning") => f.status == Status::Warning,
+                    Some("manual") => f.status == Status::Manual,
+                    Some("pass") => f.status == Status::Pass,
+                    Some("issues") => matches!(f.status, Status::Fail | Status::Open | Status::Warning),
+                    _ => true,
+                })
+                .map(finding_json)
+                .collect();
+            let mut response = json!({
+                "path": path_label,
+                "mode": mode.map_or(project.condition.as_str(), |m| m.name.as_str()),
+                "scope": scope.map_or_else(|| "Overall system".into(), |id| project.subsystem_path(id)),
+                "counts": counts,
+                "findings": filtered
+            });
+            if include_markdown {
+                let md = review::markdown_for_scope(project, mode, &all_findings, scope)?;
+                response["markdown"] = Value::String(md);
+            }
+            Ok((response, false))
+        }
+        "get_power_report" => {
+            let mode_id = opt_u32(args, "mode_id")?;
+            let mode = match mode_id {
+                Some(id) => Some(project.mode(id).ok_or("Operating mode not found.")?),
+                None => None,
+            };
+            let scope = opt_u32(args, "scope_subsystem_id")?;
+            if let Some(id) = scope {
+                if project.subsystem(id).is_none() {
+                    return Err("Subsystem not found.".into());
+                }
+            }
+            let report = power_report::Report::build(project, mode, scope)?;
+            let sections: Vec<Value> = report
+                .sections
+                .iter()
+                .map(|section| {
+                    let rows: Vec<Value> = section
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            json!({
+                                "cells": row.cells,
+                                "status": row.status.map(status_key)
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "title": section.title,
+                        "columns": section.columns,
+                        "rows": rows
+                    })
+                })
+                .collect();
+            Ok((
+                json!({
+                    "path": path_label,
+                    "title": report.title,
+                    "scope": report.scope,
+                    "mode": report.mode,
+                    "revision": report.revision,
+                    "basis": power_report::BASIS,
+                    "sections": sections
+                }),
+                false,
+            ))
+        }
+        "open_project" | "create_project" => {
+            Err("open_project and create_project are only available in headless file MCP mode; use Darah EDA's File menu for the live window.".into())
+        }
+        _ => {
+            let mut next = project.clone();
+            let payload = apply_in_memory_mutation(&mut next, path_label, name, args)?;
+            if next.blocks != project.blocks || next.ports != project.ports {
+                diagram::reanchor_routes(&mut next);
+            }
+            next.sync_protection_rails();
+            next.validate()?;
+            let mutated = next != *project;
+            *project = next;
+            Ok((payload, mutated))
+        }
+    }
+}
+
+fn apply_in_memory_mutation(
+    project: &mut Project,
+    path_label: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    match name {
+        "update_project_metadata" => {
+            if let Some(t) = opt_str(args, "title") { project.title = t.to_owned(); }
+            if let Some(p) = opt_str(args, "purpose") { project.purpose = p.to_owned(); }
+            if let Some(c) = opt_str(args, "condition") { project.condition = c.to_owned(); }
+            Ok(json!({
+                "path": path_label,
+                "title": project.title,
+                "purpose": project.purpose,
+                "condition": project.condition
+            }))
+        }
+        "add_block" => {
+            let bname = req_str(args, "name")?.to_owned();
+            let role = parse_role(opt_str(args, "role").unwrap_or("custom"))?;
+            let purpose = opt_str(args, "purpose").unwrap_or("").to_owned();
+            let template = opt_bool(args, "template").unwrap_or(false);
+            let position = parse_position_opt(args)?;
+            let size = parse_size_opt(args)?;
+            let subsystem = opt_u32(args, "subsystem_id")?;
+            let block_id = project.add_block(role, bname, template)?;
+            if !purpose.is_empty() {
+                let mut block = project.block(block_id).cloned().ok_or("Created block missing.")?;
+                block.purpose = purpose;
+                project.set_block(block)?;
+            }
+            if let Some(pos) = position { project.position_block(block_id, Some(pos))?; }
+            if let Some(sz) = size { project.resize_block(block_id, position, Some(sz))?; }
+            if let Some(sub) = subsystem { project.assign_subsystem(block_id, Some(sub))?; }
+            let created_ports: Vec<Value> = project.block_ports(block_id).map(port_json).collect();
+            Ok(json!({
+                "path": path_label,
+                "block_id": block_id,
+                "ports": created_ports,
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "update_block" => {
+            let block_id = req_u32(args, "block_id")?;
+            let mut block = project.block(block_id).cloned().ok_or("Block not found.")?;
+            if let Some(n) = opt_str(args, "name") { block.name = n.to_owned(); }
+            if let Some(r) = opt_str(args, "role") { block.role = parse_role(r)?; }
+            if let Some(p) = opt_str(args, "purpose") { block.purpose = p.to_owned(); }
+            project.set_block(block)?;
+            let position = parse_position_opt(args)?;
+            let size = parse_size_opt(args)?;
+            if let Some(pos) = position { project.position_block(block_id, Some(pos))?; }
+            if let Some(sz) = size { project.resize_block(block_id, position, Some(sz))?; }
+            if opt_bool(args, "clear_subsystem").unwrap_or(false) {
+                project.assign_subsystem(block_id, None)?;
+            } else if let Some(sub) = opt_u32(args, "subsystem_id")? {
+                project.assign_subsystem(block_id, Some(sub))?;
+            }
+            Ok(json!({
+                "path": path_label,
+                "block": project.block(block_id).map(block_json),
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "remove_blocks" => {
+            let block_ids = req_u32_array(args, "block_ids")?;
+            let removed_links = project.remove_blocks(&block_ids);
+            Ok(json!({
+                "path": path_label,
+                "removed_block_ids": block_ids,
+                "removed_bindings": removed_links,
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "add_power_converter" => {
+            let bname = req_str(args, "name")?.to_owned();
+            let topology = parse_conversion_kind(req_str(args, "topology")?)?;
+            let position = parse_position_opt(args)?;
+            let subsystem = opt_u32(args, "subsystem_id")?;
+            let block_id = project.add_power_converter(bname, topology)?;
+            if let Some(pos) = position { project.position_block(block_id, Some(pos))?; }
+            if let Some(sub) = subsystem { project.assign_subsystem(block_id, Some(sub))?; }
+            let ports: Vec<Value> = project.block_ports(block_id).map(port_json).collect();
+            Ok(json!({
+                "path": path_label,
+                "block_id": block_id,
+                "ports": ports,
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "add_or_update_port" => {
+            let port_id = opt_u32(args, "port_id")?.unwrap_or(0);
+            let block_id = opt_u32(args, "block_id")?;
+            let kind = opt_str(args, "kind").map(parse_port_kind).transpose()?;
+            let mut port = if port_id != 0 {
+                project.port(port_id).cloned().ok_or("Port not found.")?
+            } else {
+                let b_id = block_id.ok_or("block_id is required when creating a new port.")?;
+                let k = kind.ok_or("kind is required when creating a new port (signal_in, signal_out, load, rail).")?;
+                Port::new(b_id, k)
+            };
+            if let Some(k) = kind { port.kind = k; }
+            if let Some(n) = opt_str(args, "name") { port.name = n.to_owned(); }
+            if let Some(r) = opt_bool(args, "required") { port.required = r; }
+            if let Some(s) = opt_str(args, "signal") { port.signal = s.to_owned(); }
+            if let Some(p) = opt_str(args, "pin") { port.pin = p.to_owned(); }
+            if let Some(d) = opt_str(args, "rail_domain") { port.rail_domain = d.to_owned(); }
+            if let Some(ind) = opt_bool(args, "independent_rail") { port.independent_rail = ind; }
+            if let Some(n) = opt_str(args, "note") { port.note = n.to_owned(); }
+            if let Some(v) = parse_voltage_uv(args, "min_uv", "min_v")? { port.min_uv = Some(v); }
+            if let Some(v) = parse_voltage_uv(args, "max_uv", "max_v")? { port.max_uv = Some(v); }
+            if let Some(v) = parse_voltage_uv(args, "nominal_uv", "nominal_v")? { port.nominal_uv = Some(v); }
+            if opt_bool(args, "clear_current").unwrap_or(false) {
+                port.current_ua = None;
+            } else if let Some(c) = parse_current_ua(args, "current_ua", "current_ma")? {
+                port.current_ua = Some(c);
+            }
+            if let Some(pk) = opt_str(args, "power_kind").map(parse_power_kind).transpose()? { port.power.kind = pk; }
+            if let Some(pol) = opt_str(args, "polarity").map(parse_polarity).transpose()? { port.power.polarity = pol; }
+            if let Some(ph) = opt_u32(args, "phases")? {
+                port.power.phases = u8::try_from(ph).map_err(|_| "Invalid phases value.".to_owned())?;
+            }
+            if let Some(r) = opt_str(args, "ac_reference").map(parse_ac_reference).transpose()? { port.power.reference = r; }
+            if let Some(f) = opt_u64(args, "frequency_min_millihz")? { port.power.frequency_min_millihz = Some(f); }
+            if let Some(f) = opt_u64(args, "frequency_max_millihz")? { port.power.frequency_max_millihz = Some(f); }
+            let saved_id = project.set_port(port)?;
+            Ok(json!({
+                "path": path_label,
+                "port": project.port(saved_id).map(port_json),
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "remove_port" => {
+            let port_id = req_u32(args, "port_id")?;
+            project.remove_port(port_id)?;
+            Ok(json!({
+                "path": path_label,
+                "removed_port_id": port_id,
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "connect_ports" => {
+            let source_id = req_u32(args, "source_port_id")?;
+            let target_id = req_u32(args, "target_port_id")?;
+            let binding_id = project.connect(source_id, target_id)?;
+            let findings = review::evaluate(project, None);
+            let binding_finding = findings
+                .iter()
+                .find(|f| f.subject == Subject::Binding(binding_id))
+                .map(finding_json);
+            Ok(json!({
+                "path": path_label,
+                "binding_id": binding_id,
+                "binding_check": binding_finding,
+                "review_counts": review_counts(&findings)
+            }))
+        }
+        "disconnect_binding" => {
+            let binding_id = req_u32(args, "binding_id")?;
+            if project.binding(binding_id).is_none() {
+                return Err("Binding not found.".into());
+            }
+            project.unbind(binding_id);
+            Ok(json!({
+                "path": path_label,
+                "removed_binding_id": binding_id,
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "set_conversion" => {
+            let input_id = req_u32(args, "input_port_id")?;
+            let output_id = req_u32(args, "output_port_id")?;
+            let kind = parse_conversion_kind(req_str(args, "kind")?)?;
+            let mut channel = Conversion::new(input_id, output_id, kind);
+            channel.efficiency_bp = parse_bp_opt(args, "efficiency_bp", "efficiency_percent")?;
+            channel.input_pf_bp = parse_bp_opt(args, "input_pf_bp", "input_pf_percent")?;
+            channel.ground_ua = parse_current_ua(args, "ground_ua", "ground_ma")?;
+            channel.dropout_uv = parse_voltage_uv(args, "dropout_uv", "dropout_v")?;
+            project.set_conversion(channel)?;
+            Ok(json!({
+                "path": path_label,
+                "conversion": project.conversion(output_id),
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "add_mode" => {
+            let mname = req_str(args, "name")?.to_owned();
+            let mode_id = project.add_mode(mname)?;
+            Ok(json!({
+                "path": path_label,
+                "mode_id": mode_id,
+                "modes": project.modes.iter().map(|m| json!({ "id": m.id, "name": m.name })).collect::<Vec<_>>()
+            }))
+        }
+        "set_mode_current" => {
+            let mode_id = req_u32(args, "mode_id")?;
+            let port_id = req_u32(args, "port_id")?;
+            let clear = opt_bool(args, "clear_override").unwrap_or(false);
+            let mark_unknown = opt_bool(args, "mark_unknown").unwrap_or(false);
+            let current = if clear {
+                None
+            } else if mark_unknown {
+                Some(None)
+            } else {
+                let ua = parse_current_ua(args, "current_ua", "current_ma")?
+                    .ok_or("Provide current_ma, current_ua, mark_unknown=true, or clear_override=true.")?;
+                Some(Some(ua))
+            };
+            project.set_mode_current(mode_id, port_id, current)?;
+            let mode = project.mode(mode_id);
+            Ok(json!({
+                "path": path_label,
+                "mode_id": mode_id,
+                "port_id": port_id,
+                "review_counts": review_counts(&review::evaluate(project, mode))
+            }))
+        }
+        "remove_mode" => {
+            let mode_id = req_u32(args, "mode_id")?;
+            if project.mode(mode_id).is_none() {
+                return Err("Mode not found.".into());
+            }
+            project.remove_mode(mode_id);
+            Ok(json!({ "path": path_label, "removed_mode_id": mode_id }))
+        }
+        "add_subsystem" => {
+            let sname = req_str(args, "name")?.to_owned();
+            let parent = opt_u32(args, "parent_id")?;
+            let x = opt_i32(args, "x")?.unwrap_or(0);
+            let y = opt_i32(args, "y")?.unwrap_or(0);
+            let width = opt_u32(args, "width")?.unwrap_or(600);
+            let height = opt_u32(args, "height")?.unwrap_or(360);
+            let enclosed = opt_u32_array(args, "block_ids")?.unwrap_or_default();
+            let id = project.add_subsystem(
+                sname,
+                parent,
+                BlockPosition { x, y },
+                BlockSize { width, height },
+                &enclosed,
+            )?;
+            Ok(json!({
+                "path": path_label,
+                "subsystem_id": id,
+                "subsystem_path": project.subsystem_path(id)
+            }))
+        }
+        "remove_subsystem" => {
+            let subsystem_id = req_u32(args, "subsystem_id")?;
+            project.remove_subsystem(subsystem_id)?;
+            Ok(json!({ "path": path_label, "removed_subsystem_id": subsystem_id }))
+        }
+        "add_or_update_goal" => {
+            let goal_id = opt_u32(args, "goal_id")?.unwrap_or(0);
+            let owner = opt_u32(args, "owner_block_id")?;
+            let mut goal = if goal_id != 0 {
+                project.goal(goal_id).cloned().ok_or("Goal not found.")?
+            } else {
+                Goal::new(owner)
+            };
+            if let Some(d) = opt_str(args, "description") { goal.description = d.to_owned(); }
+            if let Some(m) = opt_str(args, "method") { goal.method = m.to_owned(); }
+            if let Some(n) = opt_str(args, "note") { goal.note = n.to_owned(); }
+            if owner.is_some() { goal.owner = owner; }
+            if let Some(r) = opt_u32_array(args, "responsible_block_ids")? { goal.responsible = r; }
+            let saved_id = project.set_goal(goal)?;
+            Ok(json!({ "path": path_label, "goal": project.goal(saved_id) }))
+        }
+        "add_or_update_spec_requirement" => {
+            let entry_id = opt_u32(args, "entry_id")?.unwrap_or(0);
+            let title = req_str(args, "title")?.to_owned();
+            let source = opt_str(args, "source").unwrap_or("").to_owned();
+            let method = opt_str(args, "method").unwrap_or("").to_owned();
+            let evidence = opt_str(args, "evidence").unwrap_or("").to_owned();
+            let target = match (opt_str(args, "target_kind"), opt_u32(args, "target_id")?) {
+                (None | Some("none"), _) => None,
+                (Some("block"), Some(id)) => Some(SpecTarget::Block(id)),
+                (Some("port"), Some(id)) => Some(SpecTarget::Port(id)),
+                (Some("pin"), Some(id)) => Some(SpecTarget::Pin(id)),
+                (Some("transition"), Some(id)) => Some(SpecTarget::Transition(id)),
+                _ => return Err("Provide valid target_kind (none, block, port, pin, transition) and target_id.".into()),
+            };
+            let rule = match opt_str(args, "rule_kind").unwrap_or("manual") {
+                "manual" => SpecRule::Manual,
+                "input_voltage" => {
+                    let min_uv = parse_voltage_uv(args, "min_uv", "min_v")?.ok_or("input_voltage requires min_v or min_uv.")?;
+                    let max_uv = parse_voltage_uv(args, "max_uv", "max_v")?.ok_or("input_voltage requires max_v or max_uv.")?;
+                    SpecRule::InputVoltage { min_uv, max_uv }
+                }
+                "input_power" => {
+                    let voltage_uv = parse_voltage_uv(args, "voltage_uv", "voltage_v")?.ok_or("input_power requires voltage_v or voltage_uv.")?;
+                    let limit_uw = parse_power_uw(args, "limit_uw", "limit_w")?.ok_or("input_power requires limit_w or limit_uw.")?;
+                    let mode = opt_u32(args, "mode_id")?;
+                    SpecRule::InputPower { voltage_uv, limit_uw, mode }
+                }
+                other => return Err(format!("Unknown rule_kind '{other}'. Expected manual, input_voltage, or input_power.")),
+            };
+            let saved_id = project.set_spec_entry(SpecEntry {
+                id: entry_id,
+                reference: None,
+                data: SpecData::Requirement { title, source, target, rule, method, evidence },
+            })?;
+            Ok(json!({
+                "path": path_label,
+                "entry": project.spec_entry(saved_id),
+                "review_counts": review_counts(&review::evaluate(project, None))
+            }))
+        }
+        "remove_spec_entry" => {
+            let entry_id = req_u32(args, "entry_id")?;
+            if project.spec_entry(entry_id).is_none() {
+                return Err("Spec entry not found.".into());
+            }
+            project.remove_spec_entry(entry_id);
+            Ok(json!({ "path": path_label, "removed_entry_id": entry_id }))
+        }
+        _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+pub(crate) fn handle_live_jsonrpc_line(
+    project: &mut Project,
+    path_label: &str,
+    line: &str,
+) -> (Option<String>, bool) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    let request: Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(err) => {
+            return (
+                Some(error_response(Value::Null, -32700, format!("Parse error: {err}")).to_string()),
+                false,
+            );
+        }
+    };
+    let id = request.get("id").cloned();
+    let method = match request.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => {
+            return (
+                id.map(|id| error_response(id, -32600, "Invalid Request: missing method".into()).to_string()),
+                false,
+            );
+        }
+    };
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    let Some(id) = id else {
+        return (None, false);
+    };
+
+    let mut mutated = false;
+    let result = match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let protocol = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            Ok(json!({
+                "protocolVersion": protocol,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": SERVER_INSTRUCTIONS
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": in_app_tool_definitions() })),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return (
+                    Some(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error("Missing tool name.") }).to_string()),
+                    false,
+                );
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match execute_tool_in_memory(project, path_label, name, &args) {
+                Ok((payload, did_mutate)) => {
+                    mutated = did_mutate;
+                    Ok(tool_ok(payload))
+                }
+                Err(err) => Ok(tool_error(&err)),
+            }
+        }
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/read" => (|| -> Result<Value> {
+            let uri = req_str(&params, "uri")?;
+            let label_path = PathBuf::from(path_label);
+            let (mime, text) = match uri {
+                "darah://project/summary" => (
+                    "application/json",
+                    serde_json::to_string_pretty(&project_summary_json(project, &label_path))
+                        .map_err(|e| format!("Cannot serialize summary: {e}"))?,
+                ),
+                "darah://project/review" => {
+                    let findings = review::evaluate(project, None);
+                    ("text/markdown", review::markdown_for_scope(project, None, &findings, None)?)
+                }
+                "darah://project/toml" => ("application/toml", storage::encode(project)?),
+                _ => return Err(format!("Unknown resource URI: {uri}")),
+            };
+            Ok(json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] }))
+        })(),
+        _ => {
+            return (
+                Some(error_response(id, -32601, format!("Method not found: {method}")).to_string()),
+                false,
+            );
+        }
+    };
+
+    let resp = match result {
+        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+        Err(message) => error_response(id, -32602, message),
+    };
+    (Some(resp.to_string()), mutated)
+}
+
+/// Bridges MCP stdio (used by Antigravity / Claude Code / Cursor) to a live running Darah EDA window.
+pub fn run_stdio_bridge(addr: &str) -> io::Result<()> {
+    let stream = TcpStream::connect(addr)?;
+    let mut tcp_writer = io::BufWriter::new(stream.try_clone()?);
+    let mut tcp_reader = io::BufReader::new(stream);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out_writer = io::BufWriter::new(stdout.lock());
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Check if this is a JSON-RPC notification (no id) — still forward, only expect reply when id present.
+        let expects_reply = serde_json::from_str::<Value>(trimmed)
+            .map(|v| v.get("id").is_some())
+            .unwrap_or(true);
+        writeln!(tcp_writer, "{trimmed}")?;
+        tcp_writer.flush()?;
+        if expects_reply {
+            let mut reply = String::new();
+            let n = tcp_reader.read_line(&mut reply)?;
+            if n == 0 {
+                break;
+            }
+            out_writer.write_all(reply.as_bytes())?;
+            out_writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn antigravity_bridge_entry(addr: &str) -> Value {
+    json!({
+        "command": executable_path(),
+        "args": ["mcp", "--connect", addr]
+    })
+}
+
+pub fn antigravity_bridge_config_json(addr: &str) -> String {
+    let doc = json!({
+        "mcpServers": {
+            "darah-eda": antigravity_bridge_entry(addr)
+        }
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
+}
+
+pub fn install_mcp_entry(config_path: &Path, entry: Value) -> Result<PathBuf> {
+    let mut root = if config_path.exists() {
+        let text = fs::read_to_string(config_path)
+            .map_err(|e| format!("Cannot read {}: {e}", config_path.display()))?;
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&text)
+                .map_err(|e| format!("Existing {} is not valid JSON: {e}", config_path.display()))?
+        }
+    } else {
+        json!({})
+    };
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a top-level JSON object.", config_path.display()))?;
+    let servers = obj
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| format!("'mcpServers' in {} must be a JSON object.", config_path.display()))?;
+    servers.insert("darah-eda".into(), entry);
+
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    let encoded = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Cannot encode JSON: {e}"))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Cannot stage {}: {e}", config_path.display()))?;
+    staged
+        .write_all(encoded.as_bytes())
+        .and_then(|_| staged.write_all(b"\n"))
+        .and_then(|_| staged.as_file().sync_all())
+        .map_err(|e| format!("Cannot write {}: {e}", config_path.display()))?;
+    staged
+        .persist(config_path)
+        .map_err(|e| format!("Cannot save {}: {}", config_path.display(), e.error))?;
+    Ok(config_path.to_path_buf())
+}
+
+pub fn install_antigravity_global_bridge(addr: &str) -> Result<PathBuf> {
+    let path = antigravity_global_config_path()
+        .ok_or("Cannot determine user home directory for ~/.gemini/config/mcp_config.json.")?;
+    install_mcp_entry(&path, antigravity_bridge_entry(addr))
+}
+
+pub fn install_workspace_bridge(workspace_dir: &Path, addr: &str) -> Result<PathBuf> {
+    let path = workspace_dir.join(".agents").join("mcp_config.json");
+    install_mcp_entry(&path, antigravity_bridge_entry(addr))
 }
 
 // ---------------------------------------------------------------------------

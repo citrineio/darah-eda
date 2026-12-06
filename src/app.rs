@@ -184,6 +184,10 @@ pub struct Darah {
     dismissed_disk_digest: Option<[u8; 32]>,
     show_mcp: bool,
     mcp_feedback: Option<String>,
+    agent: crate::agent::AgentPanel,
+    bridge: crate::agent::LiveBridge,
+    bridge_addr_input: String,
+    mcp_use_bridge: bool,
 }
 
 impl Darah {
@@ -223,6 +227,10 @@ impl Darah {
             dismissed_disk_digest: None,
             show_mcp: false,
             mcp_feedback: None,
+            agent: crate::agent::AgentPanel::default(),
+            bridge: crate::agent::LiveBridge::default(),
+            bridge_addr_input: crate::mcp::DEFAULT_BRIDGE_ADDR.into(),
+            mcp_use_bridge: true,
         };
         app.select(Selection::Project);
         if let Some(path) = path {
@@ -2020,7 +2028,11 @@ impl Darah {
                     if ui.button(label).clicked() { self.open_interface(block, tab); ui.close_menu(); }
                 }
             });
-            if ui.button("AI Agent").on_hover_text("Connect an MCP client such as Google Antigravity").clicked() {
+            if ui.selectable_label(self.agent.open, "Assistant").on_hover_text("Toggle in-app AI Assistant (Ctrl+Shift+A)").clicked() {
+                self.agent.open = !self.agent.open;
+            }
+            let mcp_label = if self.bridge.is_running() { "MCP ●" } else { "MCP" };
+            if ui.button(mcp_label).on_hover_text("Live MCP bridge & Google Antigravity setup").clicked() {
                 self.show_mcp = !self.show_mcp;
                 self.mcp_feedback = None;
             }
@@ -2538,30 +2550,152 @@ impl Darah {
         }
     }
 
+    fn poll_live_bridge(&mut self) {
+        let requests = self.bridge.poll();
+        if requests.is_empty() {
+            return;
+        }
+        let path_label = self
+            .file
+            .as_ref()
+            .map(|f| f.path.display().to_string())
+            .unwrap_or_else(|| "unsaved".into());
+        let mut any_mutated = false;
+        let snapshot = self.project.clone();
+        for req in requests {
+            let (reply, mutated) =
+                crate::mcp::handle_live_jsonrpc_line(&mut self.project, &path_label, &req.line);
+            if mutated {
+                any_mutated = true;
+            }
+            let _ = req.reply.send(reply.unwrap_or_default());
+        }
+        if any_mutated {
+            self.undo.push(snapshot);
+            if self.undo.len() > HISTORY_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.select_applied(self.selected);
+            self.refresh();
+            self.status = "Updated via live MCP bridge".into();
+        }
+    }
+
+    fn selection_context_pill(&self) -> Option<crate::agent::ContextPill> {
+        if self.workspace == Workspace::Checks {
+            if let Some(finding) = self.issue.and_then(|i| self.findings.get(i)) {
+                return Some(crate::agent::ContextPill {
+                    label: format!("Check: {}", finding.title),
+                    payload: serde_json::json!({
+                        "kind": "finding",
+                        "status": finding.status.label(),
+                        "title": finding.title,
+                        "detail": finding.detail,
+                        "evidence": finding.evidence,
+                        "blocks": finding.blocks,
+                        "ports": finding.ports
+                    }),
+                });
+            }
+        }
+        match self.selected {
+            Selection::Block(id) => self.project.block(id).map(|block| {
+                let ports: Vec<_> = self.project.block_ports(id).cloned().collect();
+                crate::agent::ContextPill {
+                    label: format!("Block: {} (#{id})", block.name),
+                    payload: serde_json::json!({ "kind": "block", "block": block, "ports": ports }),
+                }
+            }),
+            Selection::Port(id) => self.project.port(id).map(|port| crate::agent::ContextPill {
+                label: format!("Port: {} (#{id})", self.project.port_label(port)),
+                payload: serde_json::json!({ "kind": "port", "port": port }),
+            }),
+            Selection::Wire(id) => self.project.binding(id).map(|wire| crate::agent::ContextPill {
+                label: format!("Wire #{id}"),
+                payload: serde_json::json!({ "kind": "binding", "binding": wire }),
+            }),
+            Selection::Boundary(id) => self.project.subsystem(id).map(|sub| crate::agent::ContextPill {
+                label: format!("Subsystem: {} (#{id})", sub.name),
+                payload: serde_json::json!({ "kind": "subsystem", "subsystem": sub }),
+            }),
+            Selection::Project => Some(crate::agent::ContextPill {
+                label: format!("Project: {}", self.project.title),
+                payload: serde_json::json!({
+                    "kind": "project",
+                    "title": self.project.title,
+                    "purpose": self.project.purpose,
+                    "condition": self.project.condition
+                }),
+            }),
+        }
+    }
+
     fn mcp_window(&mut self, ctx: &egui::Context) {
         if !self.show_mcp {
             return;
         }
         let mut open = self.show_mcp;
         let project_path = self.file.as_ref().map(|f| f.path.clone());
-        let snippet = crate::mcp::antigravity_config_json(project_path.as_deref());
-        egui::Window::new("Connect AI Agent (MCP)")
+        let active_addr = self
+            .bridge
+            .addr()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.bridge_addr_input.clone());
+        let snippet = if self.mcp_use_bridge {
+            crate::mcp::antigravity_bridge_config_json(&active_addr)
+        } else {
+            crate::mcp::antigravity_config_json(project_path.as_deref())
+        };
+        egui::Window::new("AI Agent & MCP Bridge")
             .open(&mut open)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
                 ui.copyable_label(
-                    "Connect Google Antigravity (IDE / CLI) or any MCP client to edit and review this project live.",
+                    "Connect Google Antigravity, Claude Code, Cursor, or Codex directly to this live Darah EDA window or to a .darah.toml file.",
                 );
                 ui.add_space(6.0);
-                if let Some(path) = project_path.as_deref() {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.mcp_use_bridge, true, "Live Bridge (drive open window)");
+                    ui.selectable_value(&mut self.mcp_use_bridge, false, "Headless File (edit .darah.toml)");
+                });
+                ui.add_space(6.0);
+                if self.mcp_use_bridge {
+                    ui.horizontal(|ui| {
+                        ui.copyable_label("Loopback address:");
+                        ui.add_enabled(
+                            !self.bridge.is_running(),
+                            egui::TextEdit::singleline(&mut self.bridge_addr_input)
+                                .desired_width(170.0)
+                                .with_copy_menu(),
+                        );
+                        if self.bridge.is_running() {
+                            if ui.button("Stop bridge").clicked() {
+                                self.bridge.stop();
+                                self.mcp_feedback = Some("Live MCP bridge stopped.".into());
+                            }
+                            ui.copyable_colored_label(ACCENT, format!("● Listening on {active_addr}"));
+                        } else if action_button(ui, "Start live bridge") {
+                            match self.bridge.start(self.bridge_addr_input.trim(), ctx.clone()) {
+                                Ok(bound) => {
+                                    self.bridge_addr_input = bound.clone();
+                                    self.mcp_feedback = Some(format!("Live MCP bridge listening on {bound}."));
+                                }
+                                Err(err) => {
+                                    self.mcp_feedback = Some(format!("Error: {err}"));
+                                }
+                            }
+                        }
+                    });
+                } else if let Some(path) = project_path.as_deref() {
                     ui.copyable_weak(format!("Active project: {}", path.display()));
                 } else {
-                    ui.copyable_weak("No saved file open yet. Save this project to bind it directly, or let the agent call open_project.");
+                    ui.copyable_weak("No saved file open yet. Save this project to bind it directly, or use Live Bridge mode.");
                 }
                 ui.add_space(6.0);
                 ui.copyable_strong("Antigravity mcp_config.json snippet");
-                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
                     let mut preview = snippet.clone();
                     ui.add(
                         egui::TextEdit::multiline(&mut preview)
@@ -2577,7 +2711,12 @@ impl Darah {
                         self.mcp_feedback = Some("Copied mcp_config.json snippet to clipboard.".into());
                     }
                     if action_button(ui, "Install to Antigravity Global Config") {
-                        self.mcp_feedback = Some(match crate::mcp::install_antigravity_global(project_path.as_deref()) {
+                        let res = if self.mcp_use_bridge {
+                            crate::mcp::install_antigravity_global_bridge(&active_addr)
+                        } else {
+                            crate::mcp::install_antigravity_global(project_path.as_deref())
+                        };
+                        self.mcp_feedback = Some(match res {
                             Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
                             Err(err) => format!("Error: {err}"),
                         });
@@ -2589,7 +2728,12 @@ impl Darah {
                         .clicked()
                     {
                         if let Some(dir) = workspace_dir {
-                            self.mcp_feedback = Some(match crate::mcp::install_workspace_config(dir, project_path.as_deref()) {
+                            let res = if self.mcp_use_bridge {
+                                crate::mcp::install_workspace_bridge(dir, &active_addr)
+                            } else {
+                                crate::mcp::install_workspace_config(dir, project_path.as_deref())
+                            };
+                            self.mcp_feedback = Some(match res {
                                 Ok(path) => format!("Updated {}. Click Refresh in Antigravity MCP Servers.", path.display()),
                                 Err(err) => format!("Error: {err}"),
                             });
@@ -2605,7 +2749,6 @@ impl Darah {
         self.show_mcp = open;
     }
 }
-
 impl eframe::App for Darah {
     #[cfg(target_os = "linux")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2613,6 +2756,7 @@ impl eframe::App for Darah {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_live_bridge();
         self.check_disk_changes(ctx);
         #[cfg(target_os = "linux")]
         {
@@ -2638,6 +2782,9 @@ impl eframe::App for Darah {
             }
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
                 self.open_palette();
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::A)) {
+                self.agent.open = !self.agent.open;
             }
             let command = egui::Modifiers::COMMAND;
             if ctx.input_mut(|input| input.consume_key(command | egui::Modifiers::SHIFT, egui::Key::S)) {
@@ -2734,6 +2881,50 @@ impl eframe::App for Darah {
                 egui::SidePanel::right("inspector").default_width(360.0).width_range(300.0..=560.0).show(ctx, |ui| {
                     ui.add_enabled_ui(enabled && self.port_exit.is_none(), |ui| self.inspector(ui));
                 });
+            }
+        }
+        if self.agent.open {
+            let path_label = self
+                .file
+                .as_ref()
+                .map(|f| f.path.display().to_string())
+                .unwrap_or_else(|| "unsaved".into());
+            let bridge_addr = self.bridge.addr().map(str::to_owned);
+            let mut outcome = None;
+            egui::SidePanel::right("ai_assistant")
+                .default_width(350.0)
+                .width_range(280.0..=520.0)
+                .show(ctx, |ui| {
+                    outcome = Some(self.agent.show(
+                        ui,
+                        ctx,
+                        &mut self.project,
+                        &path_label,
+                        bridge_addr.as_deref(),
+                    ));
+                });
+            if let Some(outcome) = outcome {
+                if let Some(snapshot) = outcome.undo_snapshot {
+                    self.undo.push(snapshot);
+                    if self.undo.len() > HISTORY_LIMIT {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                }
+                if outcome.mutated {
+                    self.select_applied(self.selected);
+                    self.refresh();
+                    self.status = "Updated by AI Assistant".into();
+                }
+                if outcome.attach_selection_clicked {
+                    if let Some(pill) = self.selection_context_pill() {
+                        self.agent.attach_pill(pill);
+                    }
+                }
+                if outcome.open_mcp_setup_clicked {
+                    self.show_mcp = true;
+                    self.mcp_feedback = None;
+                }
             }
         }
         egui::CentralPanel::default().show(ctx, |ui| {
