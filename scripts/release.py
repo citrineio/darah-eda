@@ -618,8 +618,20 @@ def build_flatpak(source, force=False):
             for directory in ['src', 'packaging']:
                 shutil.copytree(source / directory, copied / directory)
             sync_flatpak_metadata(copied, version)
+            flatpak_target = (state / 'flatpak-target').resolve()
+            flatpak_target.mkdir(parents=True, exist_ok=True)
+            manifest_data = json.loads((source / f'packaging/flatpak/{FLATPAK_ID}.json').read_text())
+            build_options = manifest_data.setdefault('build-options', {})
+            build_options.setdefault('build-args', []).append(f'--filesystem={flatpak_target}')
+            build_options.setdefault('env', {})['CARGO_TARGET_DIR'] = str(flatpak_target)
+            for module in manifest_data.get('modules', []):
+                if module.get('name') == 'darah-eda':
+                    module['build-commands'] = [
+                        cmd.replace('target/release/darah-eda', f'{flatpak_target}/release/darah-eda')
+                        for cmd in module.get('build-commands', [])
+                    ]
             manifest = work / f'{FLATPAK_ID}.json'
-            shutil.copy2(source / f'packaging/flatpak/{FLATPAK_ID}.json', manifest)
+            manifest.write_text(json.dumps(manifest_data, indent=2) + '\n')
             with (copied / '.cargo/config.toml').open('w') as config:
                 subprocess.run(['cargo', '+stable', 'vendor', '--locked', 'vendor'], cwd=copied,
                     stdout=config, check=True)
