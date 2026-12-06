@@ -1105,6 +1105,25 @@ impl Darah {
                     role_combo(ui, "edit_role", &mut block.role);
                     ui.copyable_label("Purpose");
                     let purpose = ui.copyable_text_edit_multiline(&mut block.purpose);
+                    if ui.button("Arrange ports (Symbol convention)")
+                        .on_hover_text("Orders ports left-to-right (inputs/outputs) and top-to-bottom (power/GND)")
+                        .clicked()
+                    {
+                        self.edit("Arranged ports per symbol convention", |p| p.arrange_block_ports(block.id));
+                    }
+                    egui::CollapsingHeader::new("Part & BoM metadata (IEEE 315)")
+                        .default_open(!block.part.is_empty())
+                        .show(ui, |ui| {
+                            field(ui, "Reference designator (e.g. U1, J1)", &mut block.part.designator);
+                            field(ui, "Value (MPN, resistance/capacitance, or LED color)", &mut block.part.value);
+                            field(ui, "Manufacturer", &mut block.part.manufacturer);
+                            field(ui, "Orderable MPN (Reel/Tray suffix)", &mut block.part.mpn);
+                            field(ui, "Footprint (e.g. QFN48, 0805)", &mut block.part.footprint);
+                            field(ui, "Alternative manufacturer", &mut block.part.alt_manufacturer);
+                            field(ui, "Alternative MPN", &mut block.part.alt_mpn);
+                            field(ui, "Preferred supplier", &mut block.part.supplier);
+                            field(ui, "Supplier part number", &mut block.part.supplier_pn);
+                        });
                     let changed = self.project.block(block.id).is_some_and(|saved| saved != &*block);
                     if changed && (name.lost_focus() || purpose.lost_focus() || role != block.role) {
                         let mut block = block.clone();

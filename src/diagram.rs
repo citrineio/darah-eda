@@ -285,7 +285,7 @@ pub(crate) fn placements(ports: &[&Port]) -> HashMap<Id, crate::interfaces::Port
         result.insert(port.id, position);
     }
     for port in ports.iter().filter(|p| p.layout.is_none()) {
-        let edge = match port.kind { PortKind::SignalIn => Edge::Left, PortKind::SignalOut => Edge::Right, PortKind::Load => Edge::Bottom, PortKind::Rail => Edge::Top };
+        let edge = match port.kind { PortKind::SignalIn => Edge::Left, PortKind::SignalOut => Edge::Right, PortKind::Load => Edge::Top, PortKind::Rail => Edge::Bottom };
         let mut slot = 0;
         while !occupied.insert((edge as u8, slot)) { slot += 1; }
         result.insert(port.id, PortPosition { edge, slot });
@@ -1201,11 +1201,25 @@ impl Diagram {
                     else if project.interfaces.connectors.iter().any(|c|c.block==block.id) { "CONNECTOR" }
                     else if project.interfaces.protections.iter().any(|p|p.block==block.id) { "PROTECTION" }
                     else if project.interfaces.channels.iter().any(|c|c.block==block.id) { "SIGNAL CONVERSION" } else { block.role.label() };
+                let header = if block.part.designator.trim().is_empty() {
+                    category.to_uppercase()
+                } else {
+                    format!("{} · {}", block.part.designator.trim(), category.to_uppercase())
+                };
                 inner.text(screen(card.min + egui::vec2(12.0, 8.0)), egui::Align2::LEFT_TOP,
-                    category.to_uppercase(), FontId::proportional((10.0 * self.zoom).max(8.0)),
+                    header, FontId::proportional((10.0 * self.zoom).max(8.0)),
                     if block.role == Role::Power { POWER } else { SIGNAL });
                 inner.text(screen(card.min + egui::vec2(12.0, 24.0)), egui::Align2::LEFT_TOP,
                     &block.name, FontId::proportional((16.0 * self.zoom).max(10.0)), visuals.text_color());
+                let part_label = if !block.part.mpn.trim().is_empty() {
+                    block.part.mpn.trim()
+                } else {
+                    block.part.value.trim()
+                };
+                if !part_label.is_empty() {
+                    inner.text(screen(egui::pos2(card.left() + 12.0, card.bottom() - 16.0)), egui::Align2::LEFT_TOP,
+                        part_label, FontId::proportional((10.0 * self.zoom).max(8.0)), visuals.weak_text_color());
+                }
             }
             if click.is_some_and(|point| rect.contains(point)) {
                 clicked_block = Some(Selection::Block(block.id));

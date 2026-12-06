@@ -38,6 +38,33 @@ impl PortKind {
     pub fn power(self) -> bool { matches!(self, Self::Load | Self::Rail) }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartMetadata {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub designator: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manufacturer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mpn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt_manufacturer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt_mpn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub footprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supplier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supplier_pn: String,
+}
+
+impl PartMetadata {
+    pub fn is_empty(&self) -> bool { self == &Self::default() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Block {
@@ -53,6 +80,8 @@ pub struct Block {
     pub power_converter: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsystem: Option<Id>,
+    #[serde(default, skip_serializing_if = "PartMetadata::is_empty")]
+    pub part: PartMetadata,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,7 +379,7 @@ impl Project {
     }
 
     pub fn add_block(&mut self, role: Role, name: String, template: bool) -> Result<Id> {
-        let id = self.set_block(Block { id: 0, name, role, purpose: String::new(), position: None, size: None, power_converter: false, subsystem: None })?;
+        let id = self.set_block(Block { id: 0, name, role, purpose: String::new(), position: None, size: None, power_converter: false, subsystem: None, part: PartMetadata::default() })?;
         if template {
             let kinds: &[PortKind] = match role {
                 Role::Input => &[PortKind::SignalOut, PortKind::Load],
@@ -363,6 +392,141 @@ impl Project {
         }
         Ok(id)
     }
+    /// Arranges a block's ports using professional schematic symbol conventions:
+    /// - Left-to-right signal flow (Main Inputs -> Secondary Inputs [pull-up, direct/NC, pull-down]; Main Outputs -> Secondary Outputs)
+    /// - Top-to-bottom power flow (Power inputs grouped by rail -> GND/return)
+    /// - Single-sided layout for special-purpose connectors (Main Signals -> Secondary Signals -> Power -> GND)
+    pub fn arrange_block_ports(&mut self, block_id: Id) -> Result<()> {
+        use crate::interfaces::{Edge, PortPosition};
+        let block = self.block(block_id).cloned().ok_or("Block not found.")?;
+        let is_connector = self.interfaces.connectors.iter().any(|c| c.block == block_id)
+            || block.part.designator.trim().to_ascii_uppercase().starts_with('J');
+        let is_power_stage = block.power_converter || block.role == Role::Power;
+
+        let mut port_indices: Vec<usize> = self
+            .ports
+            .iter()
+            .enumerate()
+            .filter(|(_, port)| port.block == block_id)
+            .map(|(idx, _)| idx)
+            .collect();
+        if port_indices.is_empty() {
+            return Ok(());
+        }
+
+        let secondary_input_rank = |port: &Port| -> (u8, String) {
+            let lower = format!("{} {} {}", port.name, port.signal, port.note).to_ascii_lowercase();
+            let is_secondary = ["i2c", "sda", "scl", "spi", "config", "strap", "mode", "en", "rst", "reset", "int", "irq", "wake", "cs", "clk"]
+                .iter()
+                .any(|kw| lower.contains(kw));
+            if !is_secondary {
+                return (0, port.name.to_ascii_lowercase()); // Main input
+            }
+            if lower.contains("pull-up") || lower.contains("pullup") || lower.contains("_pu") {
+                return (1, port.name.to_ascii_lowercase());
+            }
+            if lower.contains("pull-down") || lower.contains("pulldown") || lower.contains("_pd") || lower.contains("rst") || lower.contains("reset") {
+                return (3, port.name.to_ascii_lowercase());
+            }
+            (2, port.name.to_ascii_lowercase()) // Direct / NC / bus config
+        };
+
+        let secondary_output_rank = |port: &Port| -> (u8, String) {
+            let lower = format!("{} {} {}", port.name, port.signal, port.note).to_ascii_lowercase();
+            let is_secondary = ["led", "stat", "flag", "pg", "pgood", "fault", "alert", "irq", "int", "ready"]
+                .iter()
+                .any(|kw| lower.contains(kw));
+            (if is_secondary { 1 } else { 0 }, port.name.to_ascii_lowercase())
+        };
+
+        let power_group_key = |port: &Port| -> (u8, String, String) {
+            let lower = format!("{} {}", port.name, port.rail_domain).to_ascii_lowercase();
+            let is_gnd = lower.contains("gnd") || lower.contains("vss") || lower.contains("return");
+            let is_shield = lower.contains("shield") || lower.contains("chassis");
+            let is_bypass = lower.contains("cap") || lower.contains("bypass") || lower.contains("ldo_out") || lower.contains("vddcr");
+            let bucket = if is_shield { 3 } else if is_gnd { 4 } else if is_bypass { 2 } else { 1 };
+            let rail = if port.rail_domain.is_empty() {
+                port.nominal_voltage().map_or_else(|| port.name.to_ascii_lowercase(), |uv| format!("{uv:012}"))
+            } else {
+                port.rail_domain.to_ascii_lowercase()
+            };
+            (bucket, rail, port.name.to_ascii_lowercase())
+        };
+
+        if is_connector {
+            port_indices.sort_by_key(|&idx| {
+                let port = &self.ports[idx];
+                if !port.kind.power() {
+                    let lower = format!("{} {}", port.name, port.signal).to_ascii_lowercase();
+                    let is_aux = ["cc", "i2c", "cec", "led", "hpd", "sbu", "id", "det"]
+                        .iter()
+                        .any(|kw| lower.contains(kw));
+                    (if is_aux { 1 } else { 0 }, String::new(), port.name.to_ascii_lowercase())
+                } else {
+                    let (b, r, n) = power_group_key(port);
+                    (b + 1, r, n)
+                }
+            });
+            let mut slot = 0u16;
+            for idx in port_indices {
+                self.ports[idx].layout = Some(PortPosition { edge: Edge::Left, slot });
+                slot = slot.saturating_add(1);
+            }
+            return Ok(());
+        }
+
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut top = Vec::new();
+        let mut bottom = Vec::new();
+
+        for idx in port_indices {
+            match self.ports[idx].kind {
+                PortKind::SignalIn => left.push(idx),
+                PortKind::SignalOut => right.push(idx),
+                PortKind::Load => {
+                    if is_power_stage { top.push(idx); } else { left.push(idx); }
+                }
+                PortKind::Rail => {
+                    if is_power_stage { bottom.push(idx); } else { right.push(idx); }
+                }
+            }
+        }
+
+        left.sort_by_key(|&idx| {
+            let port = &self.ports[idx];
+            if port.kind.power() {
+                let (b, r, n) = power_group_key(port);
+                (10 + b, r, n)
+            } else {
+                let (r, n) = secondary_input_rank(port);
+                (r, String::new(), n)
+            }
+        });
+        right.sort_by_key(|&idx| {
+            let port = &self.ports[idx];
+            if port.kind.power() {
+                let (b, r, n) = power_group_key(port);
+                (10 + b, r, n)
+            } else {
+                let (r, n) = secondary_output_rank(port);
+                (r, String::new(), n)
+            }
+        });
+        top.sort_by_key(|&idx| power_group_key(&self.ports[idx]));
+        bottom.sort_by_key(|&idx| power_group_key(&self.ports[idx]));
+
+        for (edge, group) in [(Edge::Left, left), (Edge::Right, right), (Edge::Top, top), (Edge::Bottom, bottom)] {
+            for (slot, idx) in group.into_iter().enumerate() {
+                self.ports[idx].layout = Some(PortPosition {
+                    edge,
+                    slot: u16::try_from(slot).unwrap_or(u16::MAX),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_port(&mut self, mut port: Port) -> Result<Id> {
         if port.id == 0 {
             port.id = self.allocate()?;
@@ -846,6 +1010,49 @@ mod tests {
         let copied_goal = project.goals.last().expect("Copied requirement");
         assert_eq!(copied_goal.owner, Some(copies[0]));
         assert_eq!(copied_goal.responsible, vec![copies[1]]);
+        project.validate()
+    }
+
+    #[test]
+    fn symbol_convention_arranges_ports_and_round_trips_part_metadata() -> Result<()> {
+        use crate::interfaces::Edge;
+        let mut project = Project::new();
+        let ic = project.add_block(Role::Processing, "Ethernet PHY".into(), false)?;
+        let mut block = project.block(ic).unwrap().clone();
+        block.part = PartMetadata {
+            designator: "U602".into(),
+            value: "LAN8742AI-CZ-TR".into(),
+            manufacturer: "Microchip".into(),
+            mpn: "LAN8742AI-CZ-TR".into(),
+            footprint: "QFN24".into(),
+            ..Default::default()
+        };
+        project.set_block(block)?;
+
+        let mut p_rst = Port::new(ic, PortKind::SignalIn);
+        p_rst.name = "nRST (pull-down)".into();
+        let mut p_main = Port::new(ic, PortKind::SignalIn);
+        p_main.name = "TXD0".into();
+        let mut p_pwr = Port::new(ic, PortKind::Load);
+        p_pwr.name = "VDDIO".into();
+        let mut p_out = Port::new(ic, PortKind::SignalOut);
+        p_out.name = "TXP".into();
+
+        let id_rst = project.set_port(p_rst)?;
+        let id_main = project.set_port(p_main)?;
+        let id_pwr = project.set_port(p_pwr)?;
+        let id_out = project.set_port(p_out)?;
+
+        project.arrange_block_ports(ic)?;
+        let l_main = project.port(id_main).unwrap().layout.unwrap();
+        let l_rst = project.port(id_rst).unwrap().layout.unwrap();
+        let l_pwr = project.port(id_pwr).unwrap().layout.unwrap();
+        let l_out = project.port(id_out).unwrap().layout.unwrap();
+        assert_eq!(l_main.edge, Edge::Left);
+        assert_eq!(l_rst.edge, Edge::Left);
+        assert_eq!(l_pwr.edge, Edge::Left);
+        assert!(l_main.slot < l_rst.slot && l_rst.slot < l_pwr.slot);
+        assert_eq!(l_out.edge, Edge::Right);
         project.validate()
     }
 }

@@ -21,7 +21,7 @@ const SERVER_NAME: &str = "darah-eda";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
-const SERVER_INSTRUCTIONS: &str = "Darah EDA MCP server for inspecting, editing, validating, and reviewing .darah.toml system-architecture projects. Every mutating tool reloads the latest file from disk, applies the edit through Darah's domain model, runs full validation, and saves atomically. Voltage fields accept either Volts (min_v, max_v, nominal_v) or exact microvolts (min_uv, max_uv, nominal_uv). Current fields accept either milliamps (current_ma) or exact microamps (current_ua).";
+const SERVER_INSTRUCTIONS: &str = "Darah EDA MCP server for inspecting, editing, validating, and reviewing .darah.toml system-architecture projects. Follow professional schematic symbol conventions (IEEE/ANSI 315-1975): populate block Part & BoM metadata (designator like U1/J1, value, up-to-date manufacturer, exact orderable MPN with packaging suffix, footprint, alt second-source, supplier PN); keep signal flow left-to-right (Main Inputs above Secondary Inputs [pull-up -> direct/NC -> pull-down] on left; Main Outputs above Secondary Outputs on right), power flow top-to-bottom grouped by rail, single-sided layout for special-purpose connectors (Main Signals -> Secondary Signals -> Power -> GND with Shield before signal GND), and split >80-pin ICs into functional subsystem units (Power, GND, DRAM, Non-volatile/SDMMC/QSPI, Comms, GPIO, Setup/Config). Call arrange_block_ports after adding or updating ports. Voltage fields accept Volts (min_v/max_v/nominal_v) or microvolts; current fields accept milliamps (current_ma) or microamps.";
 
 pub struct McpServer {
     active_path: Option<PathBuf>,
@@ -155,6 +155,11 @@ impl McpServer {
             "add_block" => self.tool_add_block(args),
             "update_block" => self.tool_update_block(args),
             "remove_blocks" => self.tool_remove_blocks(args),
+            "arrange_block_ports" => {
+                let block_id = req_u32(args, "block_id")?;
+                let (path, _project, ()) = self.mutate_project(args, |project| project.arrange_block_ports(block_id))?;
+                Ok(json!({ "path": path.display().to_string(), "arranged_block_id": block_id }))
+            },
             "add_power_converter" => self.tool_add_power_converter(args),
             "add_or_update_port" => self.tool_add_or_update_port(args),
             "remove_port" => self.tool_remove_port(args),
@@ -308,11 +313,10 @@ impl McpServer {
 
         let (path, project, block_id) = self.mutate_project(args, |project| {
             let id = project.add_block(role, name, template)?;
-            if !purpose.is_empty() {
-                let mut block = project.block(id).cloned().ok_or("Created block missing.")?;
-                block.purpose = purpose;
-                project.set_block(block)?;
-            }
+            let mut block = project.block(id).cloned().ok_or("Created block missing.")?;
+            if !purpose.is_empty() { block.purpose = purpose; }
+            apply_part_args(&mut block.part, args);
+            project.set_block(block)?;
             if let Some(pos) = position {
                 project.position_block(id, Some(pos))?;
             }
@@ -351,6 +355,7 @@ impl McpServer {
             if let Some(n) = name { block.name = n; }
             if let Some(r) = role { block.role = r; }
             if let Some(p) = purpose { block.purpose = p; }
+            apply_part_args(&mut block.part, args);
             project.set_block(block)?;
             if let Some(pos) = position {
                 project.position_block(block_id, Some(pos))?;
@@ -1347,11 +1352,10 @@ fn apply_in_memory_mutation(
             let size = parse_size_opt(args)?;
             let subsystem = opt_u32(args, "subsystem_id")?;
             let block_id = project.add_block(role, bname, template)?;
-            if !purpose.is_empty() {
-                let mut block = project.block(block_id).cloned().ok_or("Created block missing.")?;
-                block.purpose = purpose;
-                project.set_block(block)?;
-            }
+            let mut block = project.block(block_id).cloned().ok_or("Created block missing.")?;
+            if !purpose.is_empty() { block.purpose = purpose; }
+            apply_part_args(&mut block.part, args);
+            project.set_block(block)?;
             if let Some(pos) = position { project.position_block(block_id, Some(pos))?; }
             if let Some(sz) = size { project.resize_block(block_id, position, Some(sz))?; }
             if let Some(sub) = subsystem { project.assign_subsystem(block_id, Some(sub))?; }
@@ -1369,6 +1373,7 @@ fn apply_in_memory_mutation(
             if let Some(n) = opt_str(args, "name") { block.name = n.to_owned(); }
             if let Some(r) = opt_str(args, "role") { block.role = parse_role(r)?; }
             if let Some(p) = opt_str(args, "purpose") { block.purpose = p.to_owned(); }
+            apply_part_args(&mut block.part, args);
             project.set_block(block)?;
             let position = parse_position_opt(args)?;
             let size = parse_size_opt(args)?;
@@ -1384,6 +1389,11 @@ fn apply_in_memory_mutation(
                 "block": project.block(block_id).map(block_json),
                 "review_counts": review_counts(&review::evaluate(project, None))
             }))
+        }
+        "arrange_block_ports" => {
+            let block_id = req_u32(args, "block_id")?;
+            project.arrange_block_ports(block_id)?;
+            Ok(json!({ "path": path_label, "arranged_block_id": block_id }))
         }
         "remove_blocks" => {
             let block_ids = req_u32_array(args, "block_ids")?;
@@ -1920,6 +1930,18 @@ fn review_counts_refs(findings: &[&Finding]) -> Value {
     })
 }
 
+fn apply_part_args(part: &mut crate::model::PartMetadata, args: &Value) {
+    if let Some(v) = opt_str(args, "designator") { part.designator = v.to_owned(); }
+    if let Some(v) = opt_str(args, "value") { part.value = v.to_owned(); }
+    if let Some(v) = opt_str(args, "manufacturer") { part.manufacturer = v.to_owned(); }
+    if let Some(v) = opt_str(args, "mpn") { part.mpn = v.to_owned(); }
+    if let Some(v) = opt_str(args, "alt_manufacturer") { part.alt_manufacturer = v.to_owned(); }
+    if let Some(v) = opt_str(args, "alt_mpn") { part.alt_mpn = v.to_owned(); }
+    if let Some(v) = opt_str(args, "footprint") { part.footprint = v.to_owned(); }
+    if let Some(v) = opt_str(args, "supplier") { part.supplier = v.to_owned(); }
+    if let Some(v) = opt_str(args, "supplier_pn") { part.supplier_pn = v.to_owned(); }
+}
+
 fn block_json(block: &Block) -> Value {
     json!({
         "id": block.id,
@@ -1929,7 +1951,8 @@ fn block_json(block: &Block) -> Value {
         "position": block.position,
         "size": block.size,
         "power_converter": block.power_converter,
-        "subsystem": block.subsystem
+        "subsystem": block.subsystem,
+        "part": block.part
     })
 }
 
@@ -2257,7 +2280,16 @@ fn tool_definitions() -> Value {
                     "y": { "type": "integer" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
-                    "subsystem_id": { "type": "integer" }
+                    "subsystem_id": { "type": "integer" },
+                    "designator": { "type": "string", "description": "IEEE/ANSI 315-1975 reference designator (e.g. U1, J1, R1)." },
+                    "value": { "type": "string", "description": "Default MPN, passive value, crystal frequency, or LED color." },
+                    "manufacturer": { "type": "string" },
+                    "mpn": { "type": "string", "description": "Exact orderable Manufacturer Part Number with packaging suffix." },
+                    "alt_manufacturer": { "type": "string" },
+                    "alt_mpn": { "type": "string" },
+                    "footprint": { "type": "string" },
+                    "supplier": { "type": "string" },
+                    "supplier_pn": { "type": "string" }
                 },
                 "required": ["name"]
             }
@@ -2278,7 +2310,28 @@ fn tool_definitions() -> Value {
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "subsystem_id": { "type": "integer" },
-                    "clear_subsystem": { "type": "boolean" }
+                    "clear_subsystem": { "type": "boolean" },
+                    "designator": { "type": "string", "description": "IEEE/ANSI 315-1975 reference designator (e.g. U1, J1, R1)." },
+                    "value": { "type": "string", "description": "Default MPN, passive value, crystal frequency, or LED color." },
+                    "manufacturer": { "type": "string" },
+                    "mpn": { "type": "string", "description": "Exact orderable Manufacturer Part Number with packaging suffix." },
+                    "alt_manufacturer": { "type": "string" },
+                    "alt_mpn": { "type": "string" },
+                    "footprint": { "type": "string" },
+                    "supplier": { "type": "string" },
+                    "supplier_pn": { "type": "string" }
+                },
+                "required": ["block_id"]
+            }
+        }),
+        json!({
+            "name": "arrange_block_ports",
+            "description": "Arrange a block's ports per professional schematic symbol conventions (left-to-right signals, top-to-bottom power/GND, single-sided connectors).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "block_id": { "type": "integer" }
                 },
                 "required": ["block_id"]
             }
