@@ -423,6 +423,7 @@ impl McpServer {
         let signal = opt_str(args, "signal").map(str::to_owned);
         let pin = opt_str(args, "pin").map(str::to_owned);
         let rail_domain = opt_str(args, "rail_domain").map(str::to_owned);
+        let power_net = opt_str(args, "power_net").map(str::to_owned);
         let independent_rail = opt_bool(args, "independent_rail");
         let note = opt_str(args, "note").map(str::to_owned);
         let min_uv = parse_voltage_uv(args, "min_uv", "min_v")?;
@@ -451,6 +452,7 @@ impl McpServer {
             if let Some(s) = signal { port.signal = s; }
             if let Some(p) = pin { port.pin = p; }
             if let Some(d) = rail_domain { port.rail_domain = d; }
+            if let Some(n) = power_net { port.power_net = n; }
             if let Some(ind) = independent_rail { port.independent_rail = ind; }
             if let Some(n) = note { port.note = n; }
             if let Some(v) = min_uv { port.min_uv = Some(v); }
@@ -1438,6 +1440,7 @@ fn apply_in_memory_mutation(
             if let Some(s) = opt_str(args, "signal") { port.signal = s.to_owned(); }
             if let Some(p) = opt_str(args, "pin") { port.pin = p.to_owned(); }
             if let Some(d) = opt_str(args, "rail_domain") { port.rail_domain = d.to_owned(); }
+            if let Some(n) = opt_str(args, "power_net") { port.power_net = n.to_owned(); }
             if let Some(ind) = opt_bool(args, "independent_rail") { port.independent_rail = ind; }
             if let Some(n) = opt_str(args, "note") { port.note = n.to_owned(); }
             if let Some(v) = parse_voltage_uv(args, "min_uv", "min_v")? { port.min_uv = Some(v); }
@@ -1966,6 +1969,7 @@ fn port_json(port: &Port) -> Value {
         "signal": port.signal,
         "pin": port.pin,
         "rail_domain": port.rail_domain,
+        "power_net": port.power_net,
         "independent_rail": port.independent_rail,
         "min_uv": port.min_uv,
         "max_uv": port.max_uv,
@@ -2391,6 +2395,7 @@ fn tool_definitions() -> Value {
                     "current_ua": { "type": "integer" },
                     "clear_current": { "type": "boolean" },
                     "rail_domain": { "type": "string" },
+                    "power_net": { "type": "string", "description": "Named power bus/net (e.g. +3V3_SYS, VSYS_5V). Connects one Rail source (outward triangle) to any Load (inward triangle) on the same net." },
                     "independent_rail": { "type": "boolean" },
                     "power_kind": { "type": "string", "enum": ["dc", "ac"] },
                     "polarity": { "type": "string", "enum": ["positive", "negative"] },

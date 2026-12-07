@@ -100,7 +100,9 @@ pub fn evaluate(p: &Project, mode: Option<&Mode>) -> Vec<Finding> {
         results.push(finding);
     }
     for port in &p.ports {
-        let bound = p.bindings.iter().any(|b| b.source == port.id || b.target == port.id);
+        let bound = p.bindings.iter().any(|b| b.source == port.id || b.target == port.id)
+            || (port.kind == PortKind::Load && p.power_net_source(&port.power_net).is_some())
+            || (port.kind == PortKind::Rail && !p.power_net_loads(&port.power_net).is_empty());
         if port.required && (bound || port.kind != PortKind::Load) {
             let (status, detail) = if bound {
                 (Status::Pass, "An explicit connection exists. See its separate compatibility check.")
@@ -153,10 +155,45 @@ pub fn evaluate(p: &Project, mode: Option<&Mode>) -> Vec<Finding> {
         }
         results.push(finding);
     }
+    for target in p.ports.iter().filter(|port| port.kind == PortKind::Load && !port.power_net.trim().is_empty()) {
+        if p.bindings.iter().any(|b| b.target == target.id) { continue; }
+        let net = target.power_net.trim();
+        let Some(source) = p.power_net_source(net) else {
+            results.push(Finding::new(
+                Subject::Port(target.id),
+                format!("Power net {net} · {}", p.port_label(target)),
+                Status::Open,
+                format!("Power net '{net}' has no driving rail source. Assign a Rail port to '{net}'."),
+                &[target],
+            ));
+            continue;
+        };
+        let title = format!("Power net {net} · {} → {}", p.port_label(source), p.port_label(target));
+        let (status, detail) = match (source.range(), target.range()) {
+            (Some((out_min, out_max)), Some((in_min, in_max))) => {
+                let compatibility = rail::fits(source, target);
+                let fits = compatibility == Some(true);
+                let pending = network.awaiting_contract(source.id);
+                let status = match compatibility {
+                    Some(false) => Status::Fail, None => Status::Open,
+                    Some(true) if pending => Status::Open, Some(true) => Status::Pass,
+                };
+                let verdict = match compatibility { Some(true) => "fit", Some(false) => "do not fit", None => "need more data to match" };
+                let qualifier = if fits && pending { " USB-C PD contract is still unconfirmed." } else { "" };
+                let scale = Scale::for_value(u128::from(out_max.max(in_max)));
+                let interval = |min: u64, max: u64| format!("{}–{} {}",
+                    scale.number(min.into()), scale.number(max.into()), scale.label("V"));
+                (status, format!("Power net '{net}' voltage, power type, reference, frequency, and domain {verdict} the input requirements · rail {} · accepted {}.{qualifier}",
+                    interval(out_min, out_max), interval(in_min, in_max)))
+            }
+            _ => (Status::Open, "Enter both voltage bounds for the rail and supply input.".into()),
+        };
+        results.push(Finding::new(Subject::Port(target.id), title, status, detail, &[source, target]));
+    }
     for channel in &p.conversions {
         let (Some(input), Some(output)) = (p.port(channel.input), p.port(channel.output)) else { continue };
         let provider = if input.kind == PortKind::Rail { Some(input) } else {
-            p.bindings.iter().find(|wire| wire.target == input.id).and_then(|wire| p.port(wire.source))
+            p.effective_power_provider(input.id).and_then(|id| p.port(id))
         };
         let draw = network.transfer(output.id);
         let (status, detail) = match channel.kind {
@@ -309,8 +346,8 @@ pub fn nominal_power_budget(p: &Project, rail: &Port, mode: Option<&Mode>, nomin
 }
 
 fn rail_budget_with_voltage(p: &Project, rail: &Port, mode: Option<&Mode>, network: &Network, voltage: Option<u64>) -> Finding {
-    let loads: Vec<_> = p.bindings.iter().filter(|b| b.source == rail.id)
-        .filter_map(|b| p.port(b.target)).collect();
+    let loads: Vec<_> = p.effective_rail_loads(rail.id).into_iter()
+        .filter_map(|id| p.port(id)).collect();
     let internal: Vec<_> = p.conversions.iter().filter(|channel| channel.input == rail.id)
         .filter_map(|channel| p.port(channel.output)).collect();
     let known = network.demand(rail.id).known_ua;
@@ -548,6 +585,45 @@ mod tests {
         assert!(active.detail.contains("20 mA short"));
         assert_eq!(unknown.status, Status::Open);
         assert!(unknown.detail.contains("1 incomplete branch"));
+        Ok(())
+    }
+
+    #[test]
+    fn power_net_evaluates_voltage_suitability_and_rail_budget_without_wires() -> Result<()> {
+        let mut project = Project::new();
+        let supply = project.add_block(crate::model::Role::Power, "5V Buck".into(), false)?;
+        let load_a = project.add_block(crate::model::Role::Processing, "MCU".into(), false)?;
+        let load_b = project.add_block(crate::model::Role::Output, "LEDs".into(), false)?;
+
+        let mut rail = Port::new(supply, PortKind::Rail);
+        rail.name = "5V_OUT".into();
+        rail.power_net = "+5V_SYS".into();
+        rail.min_uv = Some(4_900_000);
+        rail.max_uv = Some(5_100_000);
+        rail.current_ua = Some(500_000);
+        let rail_id = project.set_port(rail)?;
+
+        let mut p_a = Port::new(load_a, PortKind::Load);
+        p_a.name = "VIN".into();
+        p_a.power_net = "+5V_SYS".into();
+        p_a.min_uv = Some(4_500_000);
+        p_a.max_uv = Some(5_500_000);
+        p_a.current_ua = Some(300_000);
+        project.set_port(p_a)?;
+
+        let mut p_b = Port::new(load_b, PortKind::Load);
+        p_b.name = "VIN".into();
+        p_b.power_net = "+5V_SYS".into();
+        p_b.min_uv = Some(4_500_000);
+        p_b.max_uv = Some(5_500_000);
+        p_b.current_ua = Some(250_000);
+        project.set_port(p_b)?;
+
+        let findings = evaluate(&project, None);
+        let budget = findings.iter().find(|f| f.subject == Subject::Rail(rail_id)).expect("rail budget");
+        assert_eq!(budget.status, Status::Fail);
+        assert!(budget.detail.contains("50 mA short"));
+        assert!(findings.iter().any(|f| f.title.contains("Power net +5V_SYS") && f.status == Status::Pass));
         Ok(())
     }
 }

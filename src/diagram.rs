@@ -1246,13 +1246,61 @@ impl Diagram {
                 let dot = if selection == Selection::Port(port.id) || hover_port == Some(port.id) || drop_port == Some(port.id) {
                     6.0
                 } else { 4.5 };
-                if selection == Selection::Port(port.id) || connect_from == Some(port.id) || highlighted_ports.contains(&port.id) {
-                    painter.circle_stroke(point, dot + 2.5, Stroke::new(1.5_f32, Color32::from_rgb(210, 221, 231)));
+                let selected_net = match selection {
+                    Selection::Port(sel_id) => project.port(sel_id).map(|p| p.power_net.trim()).filter(|s| !s.is_empty()),
+                    _ => None,
+                };
+                let same_power_net = selected_net.is_some_and(|net| !port.power_net.trim().is_empty() && port.power_net.trim().eq_ignore_ascii_case(net));
+                if selection == Selection::Port(port.id) || connect_from == Some(port.id) || highlighted_ports.contains(&port.id) || same_power_net {
+                    painter.circle_stroke(point, dot + 2.5, Stroke::new(1.5_f32, if same_power_net { POWER } else { Color32::from_rgb(210, 221, 231) }));
                 }
                 painter.circle_filled(point, dot, dot_color);
+                let has_power_net = port.kind.power() && !port.power_net.trim().is_empty();
+                if has_power_net && self.zoom >= 0.45 {
+                    let placement = label_positions[&port.id];
+                    let outward = match placement.edge {
+                        crate::interfaces::Edge::Left => egui::vec2(-1.0, 0.0),
+                        crate::interfaces::Edge::Right => egui::vec2(1.0, 0.0),
+                        crate::interfaces::Edge::Top => egui::vec2(0.0, -1.0),
+                        crate::interfaces::Edge::Bottom => egui::vec2(0.0, 1.0),
+                    };
+                    let perp = egui::vec2(-outward.y, outward.x);
+                    let stem_len = (14.0 * self.zoom).max(10.0);
+                    let tri_len = (10.0 * self.zoom).max(7.0);
+                    let tri_half = (6.0 * self.zoom).max(4.5);
+                    let stem = point + outward * stem_len;
+                    painter.line_segment([point, stem], Stroke::new(1.8_f32, dot_color));
+                    // Outward triangle = Power Source (Rail); Inward triangle = Power Load (Load)
+                    let (tip, base) = if port.kind == PortKind::Rail {
+                        (stem + outward * tri_len, stem)
+                    } else {
+                        (stem, stem + outward * tri_len)
+                    };
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![tip, base + perp * tri_half, base - perp * tri_half],
+                        dot_color,
+                        Stroke::new(1.0_f32, visuals.extreme_bg_color),
+                    ));
+                    let text_pos = stem + outward * (tri_len + (5.0 * self.zoom).max(4.0));
+                    let align = match placement.edge {
+                        crate::interfaces::Edge::Left => egui::Align2::RIGHT_CENTER,
+                        crate::interfaces::Edge::Right => egui::Align2::LEFT_CENTER,
+                        crate::interfaces::Edge::Top => egui::Align2::CENTER_BOTTOM,
+                        crate::interfaces::Edge::Bottom => egui::Align2::CENTER_TOP,
+                    };
+                    painter.text(
+                        text_pos,
+                        align,
+                        port.power_net.trim(),
+                        FontId::proportional((11.5 * self.zoom).max(9.0)),
+                        if same_power_net { Color32::WHITE } else { dot_color },
+                    );
+                }
                 if self.zoom >= 0.5 {
                     let placement = label_positions[&port.id];
                     let (label_point, align) = match placement.edge {
+                        crate::interfaces::Edge::Top if has_power_net => (world + egui::vec2(0.0, 8.0), egui::Align2::CENTER_TOP),
+                        crate::interfaces::Edge::Bottom if has_power_net => (world + egui::vec2(0.0, -8.0), egui::Align2::CENTER_BOTTOM),
                         crate::interfaces::Edge::Top => (world + egui::vec2(0.0,-10.0),egui::Align2::CENTER_BOTTOM),
                         crate::interfaces::Edge::Bottom => (world + egui::vec2(0.0,10.0),egui::Align2::CENTER_TOP),
                         crate::interfaces::Edge::Left => (world + egui::vec2(12.0,0.0),egui::Align2::LEFT_CENTER),

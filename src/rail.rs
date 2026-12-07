@@ -269,7 +269,7 @@ impl SupplyNeed<'_> {
 pub fn unmet<'a>(project: &'a Project, network: &Network) -> Vec<SupplyNeed<'a>> {
     let bound: std::collections::HashSet<_> = project.bindings.iter().map(|binding| binding.target).collect();
     let rails: Vec<_> = project.ports.iter().filter(|port| port.kind == PortKind::Rail).collect();
-    project.ports.iter().filter(|port| port.kind == PortKind::Load && port.required && !bound.contains(&port.id))
+    project.ports.iter().filter(|port| port.kind == PortKind::Load && port.required && !bound.contains(&port.id) && project.power_net_source(&port.power_net).is_none())
         .map(|input| {
             let excluded = network.downstream(input.id);
             let mut need = SupplyNeed { input, compatible: Vec::new(), pending: Vec::new(), unspecified: Vec::new() };

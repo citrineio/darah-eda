@@ -128,6 +128,8 @@ pub struct Port {
     pub source: Option<crate::rail::Source>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rail_domain: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub power_net: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub independent_rail: bool,
     pub min_uv: Option<u64>,
@@ -143,7 +145,7 @@ impl Port {
         Self {
             id: 0, block, name: kind.label().into(), kind, required: !kind.source(),
             signal: String::new(), contract: None, pin: String::new(), layout: None, signal_spec: None, power: crate::electrical::PowerSpec::default(),
-            battery: None, nominal_uv: None, voltage_preset: None, source: None, rail_domain: String::new(), independent_rail: false, min_uv: None, max_uv: None, current_ua: None,
+            battery: None, nominal_uv: None, voltage_preset: None, source: None, rail_domain: String::new(), power_net: String::new(), independent_rail: false, min_uv: None, max_uv: None, current_ua: None,
             note: String::new(),
         }
     }
@@ -346,6 +348,64 @@ impl Project {
     pub fn goal(&self, id: Id) -> Option<&Goal> { self.goals.iter().find(|g| g.id == id) }
     pub fn block_ports(&self, id: Id) -> impl Iterator<Item = &Port> {
         self.ports.iter().filter(move |port| port.block == id)
+    }
+
+    pub fn power_net_source(&self, net: &str) -> Option<&Port> {
+        let key = net.trim();
+        if key.is_empty() { return None; }
+        self.ports
+            .iter()
+            .find(|p| p.kind == PortKind::Rail && p.power_net.trim().eq_ignore_ascii_case(key))
+    }
+
+    pub fn power_net_loads(&self, net: &str) -> Vec<&Port> {
+        let key = net.trim();
+        if key.is_empty() { return Vec::new(); }
+        self.ports
+            .iter()
+            .filter(|p| p.kind == PortKind::Load && p.power_net.trim().eq_ignore_ascii_case(key))
+            .collect()
+    }
+
+    pub fn power_net_names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        for port in &self.ports {
+            let trimmed = port.power_net.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                names.push(trimmed.to_owned());
+            }
+        }
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names
+    }
+
+    pub fn effective_power_provider(&self, load_id: Id) -> Option<Id> {
+        if let Some(binding) = self.bindings.iter().find(|b| b.target == load_id) {
+            return Some(binding.source);
+        }
+        let load = self.port(load_id).filter(|p| p.kind == PortKind::Load)?;
+        self.power_net_source(&load.power_net).map(|rail| rail.id)
+    }
+
+    pub fn effective_rail_loads(&self, rail_id: Id) -> Vec<Id> {
+        let mut loads: Vec<Id> = self
+            .bindings
+            .iter()
+            .filter(|b| b.source == rail_id)
+            .map(|b| b.target)
+            .collect();
+        if let Some(rail) = self.port(rail_id).filter(|p| p.kind == PortKind::Rail) {
+            let net = rail.power_net.trim();
+            if !net.is_empty() {
+                for load in self.power_net_loads(net) {
+                    if !loads.contains(&load.id) && !self.bindings.iter().any(|b| b.target == load.id) {
+                        loads.push(load.id);
+                    }
+                }
+            }
+        }
+        loads
     }
     pub fn port_label(&self, port: &Port) -> String {
         format!("{} / {}", self.block(port.block).map_or("Unknown block", |b| b.name.as_str()), port.name)
@@ -759,7 +819,7 @@ impl Project {
                 return Err(format!("{} has fields that do not match its port type.", self.port_label(port)));
             }
             if (!port.kind.power() && port.nominal_uv.is_some())
-                || (!port.kind.power() && !port.rail_domain.is_empty())
+                || (!port.kind.power() && (!port.rail_domain.is_empty() || !port.power_net.trim().is_empty()))
                 || port.source.is_some_and(|source| port.kind != PortKind::Rail
                     || self.conversion(port.id).is_some()
                     || !source.preset.matches_power(port.power)
@@ -796,6 +856,22 @@ impl Project {
             }
             if port.range().is_some_and(|(min, max)| min > max) {
                 return Err(format!("{} has a minimum voltage above its maximum.", self.port_label(port)));
+            }
+        }
+        let mut net_sources = HashSet::new();
+        for port in self.ports.iter().filter(|p| p.kind == PortKind::Rail && !p.power_net.trim().is_empty()) {
+            let key = port.power_net.trim().to_ascii_lowercase();
+            if !net_sources.insert(key) {
+                return Err(format!("Power net '{}' has multiple sources. Use one rail or an explicit power-mux/OR-ing block.", port.power_net.trim()));
+            }
+        }
+        for port in self.ports.iter().filter(|p| p.kind == PortKind::Load && !p.power_net.trim().is_empty()) {
+            if let Some(binding) = self.bindings.iter().find(|b| b.target == port.id) {
+                if let Some(source) = self.power_net_source(&port.power_net) {
+                    if binding.source != source.id {
+                        return Err(format!("{} is wired to another rail and also assigned to power net '{}'.", self.port_label(port), port.power_net.trim()));
+                    }
+                }
             }
         }
         for goal in &self.goals {
@@ -1054,5 +1130,40 @@ mod tests {
         assert!(l_main.slot < l_rst.slot && l_rst.slot < l_pwr.slot);
         assert_eq!(l_out.edge, Edge::Right);
         project.validate()
+    }
+
+    #[test]
+    fn power_net_connects_source_to_loads_and_rejects_duplicate_drivers() -> Result<()> {
+        let mut project = Project::new();
+        let src_a = project.add_block(Role::Power, "Buck 3V3".into(), false)?;
+        let src_b = project.add_block(Role::Power, "LDO 3V3".into(), false)?;
+        let mcu = project.add_block(Role::Processing, "MCU".into(), false)?;
+
+        let mut r1 = Port::new(src_a, PortKind::Rail);
+        r1.name = "3V3".into();
+        r1.power_net = "+3V3_SYS".into();
+        r1.min_uv = Some(3_250_000);
+        r1.max_uv = Some(3_350_000);
+        r1.current_ua = Some(500_000);
+        let r1_id = project.set_port(r1)?;
+
+        let mut load = Port::new(mcu, PortKind::Load);
+        load.name = "VDD".into();
+        load.power_net = "+3V3_SYS".into();
+        load.min_uv = Some(3_000_000);
+        load.max_uv = Some(3_600_000);
+        load.current_ua = Some(120_000);
+        let load_id = project.set_port(load)?;
+
+        project.validate()?;
+        assert_eq!(project.effective_power_provider(load_id), Some(r1_id));
+        assert_eq!(project.effective_rail_loads(r1_id), vec![load_id]);
+
+        let mut r2 = Port::new(src_b, PortKind::Rail);
+        r2.name = "3V3_ALT".into();
+        r2.power_net = "+3v3_sys".into();
+        project.set_port(r2)?;
+        assert!(project.validate().is_err());
+        Ok(())
     }
 }

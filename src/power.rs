@@ -186,9 +186,18 @@ impl Graph {
     fn new(project: &Project) -> Self {
         let mut edges: HashMap<_, Vec<_>> = project.ports.iter()
             .filter(|port| port.kind.power()).map(|port| (port.id, Vec::new())).collect();
+        let mut wired_targets = HashSet::new();
         for binding in &project.bindings {
             if let Some(list) = edges.get_mut(&binding.source) {
                 list.push(Edge::Wire(binding.target));
+                wired_targets.insert(binding.target);
+            }
+        }
+        for load in project.ports.iter().filter(|p| p.kind == PortKind::Load && !wired_targets.contains(&p.id)) {
+            if let Some(source) = project.power_net_source(&load.power_net) {
+                if let Some(list) = edges.get_mut(&source.id) {
+                    list.push(Edge::Wire(load.id));
+                }
             }
         }
         for channel in &project.conversions {
@@ -282,8 +291,8 @@ impl Project {
         for id in graph.order() {
             let Some(&input_id) = inherited.get(&id) else { continue };
             let Some(input) = self.port(input_id) else { continue };
-            let provider = self.bindings.iter().find(|wire| wire.target == input_id)
-                .and_then(|wire| self.port(wire.source))
+            let provider = self.effective_power_provider(input_id)
+                .and_then(|id| self.port(id))
                 .filter(|port| port.power.kind == input.power.kind && port.power.polarity == input.power.polarity);
             let source = provider.filter(|port| port.range().is_some()).unwrap_or(input);
             let values = (source.min_uv, source.max_uv, source.nominal_uv, source.power, source.rail_domain.clone());
@@ -357,7 +366,12 @@ impl Network {
         let mut graph = Graph::new(project);
         let ports: HashMap<_, _> = project.ports.iter().map(|port| (port.id, port)).collect();
         let channels: HashMap<_, _> = project.conversions.iter().map(|channel| (channel.output, channel)).collect();
-        let providers: HashMap<_, _> = project.bindings.iter().map(|binding| (binding.target, binding.source)).collect();
+        let mut providers: HashMap<_, _> = project.bindings.iter().map(|binding| (binding.target, binding.source)).collect();
+        for load in project.ports.iter().filter(|p| p.kind == PortKind::Load) {
+            if let Some(source) = project.power_net_source(&load.power_net) {
+                providers.entry(load.id).or_insert(source.id);
+            }
+        }
         let unspecified = graph.add_unspecified_channels(project, &providers);
         let order = graph.order();
         let mut pending = HashSet::new();

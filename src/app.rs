@@ -176,6 +176,7 @@ pub struct Darah {
     show_modes: bool,
     show_power: bool,
     power_in_watts: bool,
+    power_diagram_view: bool,
     new_mode_name: String,
     rename_mode: String,
     spec_editor: spec_ui::Editor,
@@ -219,7 +220,7 @@ impl Darah {
             pending: None, allow_close: false, add_block: None, place_block: None, boundary_editor: None, drawing_boundary: None, review_scope: None, pending_link: None, budget_editor: None, return_to_check: None, picker: None, palette: None,
             open_only: true, show_outline: true, show_inspector: true, workspace: Workspace::Diagram, return_to_requirements: false, welcome: true, help: crate::help::Help::default(), guide: None,
             voltage_unit: Scale::Milli, current_unit: Scale::Milli,
-            active_mode: None, show_modes: false, show_power: false, power_in_watts: false,
+            active_mode: None, show_modes: false, show_power: false, power_in_watts: false, power_diagram_view: false,
             new_mode_name: String::new(), rename_mode: String::new(),
             spec_editor: spec_ui::Editor::default(),
             interface_editor: crate::interface_ui::Editor::default(),
@@ -439,6 +440,7 @@ impl Darah {
             if candidate.kind.power() {
                 details.apply(&mut candidate)?;
                 candidate.rail_domain = candidate.rail_domain.trim().to_owned();
+                candidate.power_net = candidate.power_net.trim().to_owned();
                 candidate.min_uv = self.voltage_unit.parse(&numbers[0]).map_err(|e| format!("Minimum voltage: {e}"))?;
                 candidate.max_uv = self.voltage_unit.parse(&numbers[1]).map_err(|e| format!("Maximum voltage: {e}"))?;
                 candidate.current_ua = self.current_unit.parse(&numbers[2]).map_err(|e| format!("Current: {e}"))?;
@@ -1197,6 +1199,35 @@ impl Darah {
                         if let Some(input) = inherited.and_then(|input| self.project.port(input)) {
                             ui.copyable_weak(format!("Voltage follows {}. Override it in the protection settings.", self.project.port_label(input)));
                         }
+                        let dir_hint = if port.kind == PortKind::Rail {
+                            "Power net / bus (Source — outward ▲)"
+                        } else {
+                            "Power net / bus (Load — inward ▼)"
+                        };
+                        let net_field = field(ui, dir_hint, &mut port.power_net);
+                        enter_port_field |= field_enter(ui, net_field);
+                        let existing_nets = self.project.power_net_names();
+                        if !existing_nets.is_empty() {
+                            egui::ComboBox::from_id_salt("power_net_picker")
+                                .selected_text(if port.power_net.trim().is_empty() { "Pick existing power net…" } else { port.power_net.trim() })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut port.power_net, String::new(), "None (wired only)");
+                                    for net in &existing_nets {
+                                        ui.selectable_value(&mut port.power_net, net.clone(), net);
+                                    }
+                                });
+                        }
+                        if !port.power_net.trim().is_empty() {
+                            let net = port.power_net.trim();
+                            let src = self.project.power_net_source(net);
+                            let loads = self.project.power_net_loads(net);
+                            ui.copyable_weak(format!(
+                                "Net '{}': Source = {} · {} load(s)",
+                                net,
+                                src.map(|s| self.project.port_label(s)).unwrap_or_else(|| "None assigned".into()),
+                                loads.len()
+                            ));
+                        }
                         ui.copyable_label(if port.kind.source() { "Declared output interval" } else { "Accepted input interval" });
                         if let Err(error) = unit_picker(ui, "Voltage units", "V", &mut self.voltage_unit, &mut numbers[..2]) {
                             self.error = Some(error);
@@ -1686,6 +1717,9 @@ impl Darah {
         egui::Window::new("Power review").open(&mut open).default_width(630.0).show(ctx, |ui| {
             self.review_scope_picker(ui, "power_scope");
             ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.power_diagram_view, false, "Budgets");
+                ui.selectable_value(&mut self.power_diagram_view, true, "Power diagram");
+                ui.separator();
                 ui.selectable_value(&mut self.power_in_watts, false, "Current (A)");
                 ui.selectable_value(&mut self.power_in_watts, true, "Nominal power (W)");
                 ui.separator();
@@ -1707,6 +1741,14 @@ impl Darah {
             }
             if self.power_in_watts {
                 ui.copyable_weak("DC power is recalculated at nominal voltages. The design verdict still uses voltage limits.");
+            }
+            if self.power_diagram_view {
+                ui.copyable_weak("Auto-laid-out power tree (sources -> converters/protection -> loads). Click any node to inspect it.");
+                if let Some(sel) = self.render_power_diagram(ui) {
+                    self.select(sel);
+                    self.show_inspector = true;
+                }
+                return;
             }
             ui.copyable_label("Compare rail limits with local and downstream demand by mode. Select a row to inspect its contributors.");
             let modes: Vec<_> = std::iter::once(None).chain(self.project.modes.iter().map(Some))
@@ -1756,6 +1798,203 @@ impl Darah {
         self.show_power = open;
         if let Some(format) = export { self.export_power_review(format); }
         if let Some((rail, mode)) = picked { self.open_power_finding(rail, mode); }
+    }
+
+    fn render_power_diagram(&self, ui: &mut egui::Ui) -> Option<Selection> {
+        use std::collections::{BTreeMap, HashMap};
+        let mode = self.mode();
+        let network = Network::new(&self.project, mode);
+        let nominal = self.power_in_watts.then(|| Network::nominal(&self.project, mode));
+        let in_scope = |block_id: Id| {
+            self.review_scope.is_none_or(|scope| self.project.block_in_scope(block_id, scope))
+        };
+
+        // Collect all blocks that participate in power (have at least one Rail or Load port).
+        let mut power_blocks: Vec<&Block> = self
+            .project
+            .blocks
+            .iter()
+            .filter(|b| in_scope(b.id) && self.project.block_ports(b.id).any(|p| p.kind.power()))
+            .collect();
+        if power_blocks.is_empty() {
+            ui.copyable_weak("No power sources, converters, or loads in scope.");
+            return None;
+        }
+
+        // Compute topological depth of each block in the power tree (0 = root sources, 1+ = downstream).
+        let mut depth: HashMap<Id, usize> = power_blocks.iter().map(|b| (b.id, 0)).collect();
+        let mut edges: Vec<(Id, Id, String, Status, bool)> = Vec::new(); // (from_block, to_block, label, status, is_net)
+
+        for rail in self.project.ports.iter().filter(|p| p.kind == PortKind::Rail && in_scope(p.block)) {
+            let budget = review::rail_budget(&self.project, rail, mode, &network);
+            for load_id in self.project.effective_rail_loads(rail.id) {
+                let Some(load) = self.project.port(load_id) else { continue };
+                if !in_scope(load.block) { continue; }
+                let wired = self.project.bindings.iter().any(|b| b.source == rail.id && b.target == load.id);
+                let compat = crate::rail::fits(rail, load);
+                let edge_status = match compat {
+                    Some(false) => Status::Fail,
+                    None => Status::Open,
+                    Some(true) if budget.status == Status::Fail => Status::Fail,
+                    Some(true) => Status::Pass,
+                };
+                let net_tag = if wired {
+                    rail.name.clone()
+                } else {
+                    format!("net: {}", load.power_net.trim())
+                };
+                edges.push((rail.block, load.block, net_tag, edge_status, !wired));
+            }
+        }
+
+        for _ in 0..power_blocks.len() {
+            let mut changed = false;
+            for (from, to, _, _, _) in &edges {
+                let d_from = depth.get(from).copied().unwrap_or(0);
+                let d_to = depth.get(to).copied().unwrap_or(0);
+                if from != to && d_to <= d_from {
+                    depth.insert(*to, d_from + 1);
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+
+        let mut layers: BTreeMap<usize, Vec<&Block>> = BTreeMap::new();
+        power_blocks.sort_by_key(|b| (depth.get(&b.id).copied().unwrap_or(0), b.name.clone()));
+        for block in &power_blocks {
+            let d = depth.get(&block.id).copied().unwrap_or(0);
+            layers.entry(d).or_default().push(*block);
+        }
+
+        let card_w = 210.0_f32;
+        let card_h = 84.0_f32;
+        let col_gap = 70.0_f32;
+        let row_gap = 22.0_f32;
+        let pad = 20.0_f32;
+        let cols = layers.len().max(1);
+        let max_rows = layers.values().map(Vec::len).max().unwrap_or(1);
+        let canvas_w = (pad * 2.0 + cols as f32 * card_w + (cols.saturating_sub(1)) as f32 * col_gap).max(580.0);
+        let canvas_h = (pad * 2.0 + max_rows as f32 * card_h + (max_rows.saturating_sub(1)) as f32 * row_gap).max(320.0);
+
+        let mut clicked = None;
+        egui::ScrollArea::both()
+            .id_salt("power_tree_scroll")
+            .max_height(480.0)
+            .show(ui, |ui| {
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 23, 32));
+
+                let mut rects: HashMap<Id, egui::Rect> = HashMap::new();
+                for (col_idx, (_layer_idx, blocks)) in layers.iter().enumerate() {
+                    let x = rect.left() + pad + col_idx as f32 * (card_w + col_gap);
+                    for (row_idx, block) in blocks.iter().enumerate() {
+                        let y = rect.top() + pad + row_idx as f32 * (card_h + row_gap);
+                        rects.insert(block.id, egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(card_w, card_h)));
+                    }
+                }
+
+                // Draw edges
+                for (from, to, label, status, is_net) in &edges {
+                    let (Some(r_from), Some(r_to)) = (rects.get(from), rects.get(to)) else { continue };
+                    let p1 = egui::pos2(r_from.right(), r_from.center().y);
+                    let p2 = egui::pos2(r_to.left(), r_to.center().y);
+                    let col = status_color(*status);
+                    let mid_x = (p1.x + p2.x) * 0.5;
+                    let pts = [p1, egui::pos2(mid_x, p1.y), egui::pos2(mid_x, p2.y), p2];
+                    if *is_net {
+                        for seg in pts.windows(2) {
+                            painter.add(egui::Shape::dashed_line(seg, egui::Stroke::new(1.6_f32, col), 6.0, 4.0));
+                        }
+                    } else {
+                        for seg in pts.windows(2) {
+                            painter.line_segment([seg[0], seg[1]], egui::Stroke::new(2.0_f32, col));
+                        }
+                    }
+                    // Arrowhead at p2
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p2, p2 + egui::vec2(-7.0, -4.0), p2 + egui::vec2(-7.0, 4.0)],
+                        col,
+                        egui::Stroke::NONE,
+                    ));
+                    painter.text(
+                        egui::pos2(mid_x, (p1.y + p2.y) * 0.5 - 6.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        label,
+                        egui::FontId::proportional(10.0),
+                        col,
+                    );
+                }
+
+                // Draw block cards
+                let click_pos = response.clicked().then(|| response.interact_pointer_pos()).flatten();
+                for block in &power_blocks {
+                    let card = rects[&block.id];
+                    let selected = self.selected == Selection::Block(block.id);
+                    let rails: Vec<_> = self.project.block_ports(block.id).filter(|p| p.kind == PortKind::Rail).collect();
+                    let loads: Vec<_> = self.project.block_ports(block.id).filter(|p| p.kind == PortKind::Load).collect();
+                    let block_status = rails
+                        .iter()
+                        .map(|r| review::rail_budget(&self.project, r, mode, &network).status)
+                        .min_by_key(|s| match s {
+                            Status::Fail => 0,
+                            Status::Open => 1,
+                            Status::Warning => 2,
+                            Status::Manual => 3,
+                            Status::Pass => 4,
+                        })
+                        .unwrap_or(Status::Pass);
+                    let border = if selected { Color32::WHITE } else { status_color(block_status) };
+                    painter.rect_filled(card, 5.0, Color32::from_rgb(29, 39, 51));
+                    painter.rect_stroke(card, 5.0, egui::Stroke::new(if selected { 2.0_f32 } else { 1.2_f32 }, border), egui::StrokeKind::Inside);
+
+                    let title = if block.part.designator.trim().is_empty() {
+                        block.name.clone()
+                    } else {
+                        format!("{} · {}", block.part.designator.trim(), block.name)
+                    };
+                    painter.with_clip_rect(card.shrink(6.0)).text(
+                        card.min + egui::vec2(8.0, 6.0),
+                        egui::Align2::LEFT_TOP,
+                        title,
+                        egui::FontId::proportional(12.5),
+                        Color32::WHITE,
+                    );
+
+                    let summary = if let Some(rail) = rails.first() {
+                        let bud = review::rail_budget(&self.project, rail, mode, &network);
+                        let watts = nominal.as_ref().and_then(|nom| review::nominal_power_budget(&self.project, rail, mode, nom));
+                        let line = watts.as_ref().map_or(bud.detail.as_str(), |w| w.detail.as_str());
+                        format!("Out: {} · {}", rail.name, line)
+                    } else if let Some(load) = loads.first() {
+                        let d = network.demand(load.id);
+                        format!("In: {} · {}", load.name, review::demand_label(d))
+                    } else {
+                        String::new()
+                    };
+                    painter.with_clip_rect(card.shrink(6.0)).text(
+                        card.min + egui::vec2(8.0, 26.0),
+                        egui::Align2::LEFT_TOP,
+                        summary,
+                        egui::FontId::proportional(10.0),
+                        MUTED,
+                    );
+                    if !block.part.mpn.trim().is_empty() {
+                        painter.with_clip_rect(card.shrink(6.0)).text(
+                            egui::pos2(card.left() + 8.0, card.bottom() - 14.0),
+                            egui::Align2::LEFT_TOP,
+                            block.part.mpn.trim(),
+                            egui::FontId::proportional(9.5),
+                            ACCENT,
+                        );
+                    }
+                    if click_pos.is_some_and(|p| card.contains(p)) {
+                        clicked = Some(Selection::Block(block.id));
+                    }
+                }
+            });
+        clicked
     }
 
     fn open_power_finding(&mut self, rail: Id, mode: Option<Id>) {
