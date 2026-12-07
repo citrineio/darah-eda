@@ -35,6 +35,40 @@ impl CopyableText for Ui {
     fn copyable_label(&mut self, text: impl Into<WidgetText>) -> Response {
         let text = text.into();
         let content = text.text().to_owned();
+        if self.layout().main_dir() == egui::Direction::LeftToRight && self.layout().main_wrap() {
+            // In egui 0.31 horizontal_wrapped layouts, a wrapping selectable Label
+            // indents row 0 by leading_space and unions all row rects into one
+            // click/drag hitbox that covers earlier buttons on row 0 (e.g. File).
+            // Extending lets horizontal_wrapped move the label cleanly to the next
+            // row when it fits on one line; for very long labels on a non-empty
+            // row, start a fresh vertical block on the next row so it still wraps
+            // without overlapping earlier widgets.
+            let available = self.available_width();
+            let before_wrap = self.available_size_before_wrap().x;
+            let on_non_empty_row = available.is_finite() && (available - before_wrap) > 0.5;
+            let single_line_width = self.fonts(|fonts| {
+                let mut job = text.clone().into_layout_job(
+                    self.style(),
+                    egui::FontSelection::Default,
+                    self.text_valign(),
+                );
+                job.wrap.max_width = f32::INFINITY;
+                fonts.layout_job(job).size().x
+            });
+            let mut label = Label::new(text).selectable(true);
+            if !available.is_finite() || single_line_width <= available {
+                label = label.extend();
+            } else if on_non_empty_row {
+                let response = self.allocate_ui(egui::vec2(available, 0.0), |ui| {
+                    ui.add(label)
+                }).inner;
+                copy_menu(&response, &content, None);
+                return response;
+            }
+            let response = self.add(label);
+            copy_menu(&response, &content, None);
+            return response;
+        }
         let response = self.add(Label::new(text).selectable(true));
         copy_menu(&response, &content, None);
         response

@@ -705,6 +705,10 @@ impl Project {
             let original = port.id;
             port.id = 0;
             port.block = block_copies[&port.block];
+            if port.kind == PortKind::Rail {
+                // Avoid creating a duplicate single-driver power net when copying a supply block.
+                port.power_net.clear();
+            }
             port_copies.insert(original, self.set_port(port)?);
         }
         for mode in &mut self.modes {
@@ -951,20 +955,21 @@ impl Project {
         }
         let mut rail = Port::new(supply, PortKind::Rail);
         rail.name = "3V3".into();
+        rail.power_net = "+3V3".into();
         rail.min_uv = Some(3_250_000);
         rail.max_uv = Some(3_350_000);
         rail.current_ua = Some(300_000);
         rail.note = "Illustrative capacity for normal operation.".into();
-        let rail_id = p.set_port(rail)?;
+        p.set_port(rail)?;
         for (block, current) in [(sensor, 35), (controller, 160), (indicator, 15)] {
             let mut load = Port::new(block, PortKind::Load);
             load.name = "3V3 input".into();
+            load.power_net = "+3V3".into();
             load.min_uv = Some(3_100_000);
             load.max_uv = Some(3_500_000);
             load.current_ua = Some(current * 1000);
             load.note = "Illustrative maximum in normal operation.".into();
-            let load_id = p.set_port(load)?;
-            p.connect(rail_id, load_id)?;
+            p.set_port(load)?;
         }
         p.set_goal(Goal {
             id: 0, reference: None, owner: None, description: "Report ambient temperature".into(),
@@ -983,13 +988,13 @@ impl Project {
         let alert = project.add_alert()?;
         let load = project.block_ports(alert).find(|port| port.kind == PortKind::Load)
             .cloned().ok_or("Sample alert load missing.")?;
-        let rail = project.ports.iter().find(|port| port.kind == PortKind::Rail)
-            .map(|port| port.id).ok_or("Sample supply missing.")?;
+        let rail_net = project.ports.iter().find(|port| port.kind == PortKind::Rail)
+            .map(|port| port.power_net.clone()).ok_or("Sample supply missing.")?;
         let mut idle_load = load;
+        idle_load.power_net = rail_net;
         idle_load.current_ua = Some(0);
         idle_load.note = "Illustrative alert load. Set in each operating mode.".into();
         let load = project.set_port(idle_load)?;
-        project.connect(rail, load)?;
         let active = project.add_mode("Alert active".into())?;
         project.set_mode_current(active, load, Some(Some(110_000)))?;
         let unknown = project.add_mode("Alert draw unknown".into())?;
@@ -1054,12 +1059,14 @@ mod tests {
         owned.description = "Calibrate sensor".into();
         let owned = project.set_goal(owned)?;
 
-        assert_eq!(project.remove_blocks(&[sensor]), 2);
+        assert_eq!(project.remove_blocks(&[sensor]), 1);
         assert!(project.block(sensor).is_none());
         assert!(project.block_ports(sensor).next().is_none());
         assert!(project.goal(owned).is_none());
         assert_eq!(project.goals[0].responsible, vec![controller]);
-        assert_eq!(project.bindings.len(), 3);
+        assert_eq!(project.bindings.len(), 1);
+        let rail = project.ports.iter().find(|p| p.kind == PortKind::Rail).unwrap().id;
+        assert_eq!(project.effective_rail_loads(rail).len(), 2);
         project.validate()
     }
 
@@ -1164,6 +1171,44 @@ mod tests {
         r2.power_net = "+3v3_sys".into();
         project.set_port(r2)?;
         assert!(project.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn included_examples_define_power_nets_without_direct_power_wires() -> Result<()> {
+        for project in [
+            Project::monitor()?,
+            Project::modes_demo()?,
+            crate::power::example(false)?,
+            crate::power::example(true)?,
+        ] {
+            project.validate()?;
+            assert!(
+                project.bindings.iter().all(|b| !project.port(b.source).unwrap().kind.power()),
+                "{} should not use direct power wire bindings",
+                project.title
+            );
+            let rails: Vec<_> = project.ports.iter().filter(|p| p.kind == PortKind::Rail).collect();
+            assert!(!rails.is_empty());
+            for rail in rails {
+                assert!(!rail.power_net.trim().is_empty(), "{} rail {} should declare a power net", project.title, rail.name);
+            }
+            for load in project.ports.iter().filter(|p| p.kind == PortKind::Load) {
+                assert!(!load.power_net.trim().is_empty(), "{} load {} should declare a power net", project.title, load.name);
+                assert!(project.effective_power_provider(load.id).is_some(), "{} load {} should resolve to a rail via power net", project.title, load.name);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicating_power_supply_block_clears_rail_power_net_and_validates() -> Result<()> {
+        let mut project = Project::monitor()?;
+        let supply = project.blocks.iter().find(|b| b.role == Role::Power).unwrap().id;
+        let copies = project.duplicate_blocks(&[(supply, BlockPosition { x: 600, y: 300 })])?;
+        project.validate()?;
+        let copied_rail = project.block_ports(copies[0]).find(|p| p.kind == PortKind::Rail).unwrap();
+        assert!(copied_rail.power_net.is_empty());
         Ok(())
     }
 }

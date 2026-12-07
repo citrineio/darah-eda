@@ -314,8 +314,8 @@ pub(crate) fn rail_limits(project: &Project, rail: &Port, mode: Option<&Mode>) -
         let Some(stage) = project.interfaces.protections.iter().find(|stage| !stage.shunt && stage.exit == Some(output))
             else { break };
         limits.push((LimitSource::Protection(stage.id), stage.current_limit_ua));
-        let Some(source) = project.bindings.iter().find(|wire| wire.target == stage.entry)
-            .and_then(|wire| project.port(wire.source)) else { break };
+        let Some(source) = project.effective_power_provider(stage.entry)
+            .and_then(|id| project.port(id)) else { break };
         limits.push((LimitSource::Rail(source.id), effective_current(source, mode)));
         output = source.id;
     }
@@ -466,7 +466,7 @@ pub fn markdown(p: &Project, mode: Option<&Mode>, findings: &[Finding]) -> Resul
         out.push_str("\n## Systems and subsystems\n\n");
         for scope in &p.subsystems {
             let _ = writeln!(out, "- {} · {} block(s) · {} boundary interface(s)", literal(&p.subsystem_path(scope.id)),
-                p.blocks.iter().filter(|block| p.block_in_scope(block.id, scope.id)).count(), p.boundary_crossings(scope.id).count());
+                p.blocks.iter().filter(|block| p.block_in_scope(block.id, scope.id)).count(), p.boundary_links(scope.id).len());
         }
     }
     out.push_str("\n## Blocks\n\n");
@@ -558,14 +558,14 @@ mod tests {
         let alert = project.ports.iter()
             .find(|port| mode.current_override(port.id) == Some(Some(110_000))).unwrap().id;
         let active = mode.id;
-        let binding = project.bindings.iter().find(|binding| binding.target == alert).unwrap().clone();
-        project.unbind(binding.id);
+        let source = project.effective_power_provider(alert).unwrap();
+        project.ports.iter_mut().find(|port| port.id == alert).unwrap().power_net.clear();
         let baseline = project.clone();
-        let idle = connection_preview(&project, None, binding.source, alert, &evaluate(&project, None))?;
+        let idle = connection_preview(&project, None, source, alert, &evaluate(&project, None))?;
         assert!(!idle.is_empty() && idle.iter().all(|check| check.status == Status::Pass));
-        let active = connection_preview(&project, Some(active), alert, binding.source,
+        let active = connection_preview(&project, Some(active), alert, source,
             &evaluate(&project, project.mode(active)))?;
-        assert!(active.iter().any(|check| check.subject == Subject::Rail(binding.source)
+        assert!(active.iter().any(|check| check.subject == Subject::Rail(source)
             && check.status == Status::Fail && check.detail.contains("20 mA short")));
         assert_eq!(project, baseline);
         Ok(())
@@ -626,16 +626,60 @@ mod tests {
         assert!(findings.iter().any(|f| f.title.contains("Power net +5V_SYS") && f.status == Status::Pass));
         Ok(())
     }
+
+    #[test]
+    fn series_protection_inherits_upstream_power_net_current_limit() -> Result<()> {
+        let mut project = Project::new();
+        let src = project.add_block(crate::model::Role::Power, "5V Source".into(), false)?;
+        let fuse = project.add_block(crate::model::Role::Custom, "Fuse".into(), false)?;
+        let mut rail = Port::new(src, PortKind::Rail);
+        rail.name = "5V".into();
+        rail.power_net = "+5V_IN".into();
+        rail.min_uv = Some(5_000_000);
+        rail.max_uv = Some(5_000_000);
+        rail.current_ua = Some(250_000);
+        project.set_port(rail)?;
+
+        let mut entry = Port::new(fuse, PortKind::Load);
+        entry.name = "IN".into();
+        entry.power_net = "+5V_IN".into();
+        entry.min_uv = Some(4_500_000);
+        entry.max_uv = Some(5_500_000);
+        let entry_id = project.set_port(entry)?;
+
+        let mut exit = Port::new(fuse, PortKind::Rail);
+        exit.name = "OUT".into();
+        exit.min_uv = Some(5_000_000);
+        exit.max_uv = Some(5_000_000);
+        exit.current_ua = Some(1_000_000);
+        let exit_id = project.set_port(exit)?;
+
+        let mut stage = crate::interfaces::Protection::new(fuse, entry_id, "Fuse");
+        stage.id = project.allocate()?;
+        stage.shunt = false;
+        stage.exit = Some(exit_id);
+        stage.current_limit_ua = Some(500_000);
+        project.interfaces.protections.push(stage);
+        project.validate()?;
+
+        let limits = rail_limits(&project, project.port(exit_id).unwrap(), None);
+        assert_eq!(effective_limit(&limits), Some(250_000));
+        Ok(())
+    }
 }
 
 pub fn boundary_lines(p: &Project, scope: Id, mode: Option<&Mode>, watts: bool, power_only: bool) -> Vec<String> {
     let network = if watts { Network::nominal(p, mode) } else { Network::new(p, mode) };
     let limit_network = watts.then(|| Network::new(p, mode));
-    p.boundary_crossings(scope).filter_map(|(wire, inbound)| {
-        let from = p.port(wire.source)?;
-        let to = p.port(wire.target)?;
+    p.boundary_links(scope).into_iter().filter_map(|(source_id, target_id, inbound)| {
+        let from = p.port(source_id)?;
+        let to = p.port(target_id)?;
         let direction = if inbound { "Import" } else { "Export" };
         if power_only && !from.kind.power() { return None; }
+        let wired = p.bindings.iter().any(|wire| wire.source == source_id && wire.target == target_id);
+        let net_tag = if !wired && !to.power_net.trim().is_empty() {
+            format!(" · net {}", to.power_net.trim())
+        } else { String::new() };
         let value = if from.kind.power() {
             let demand = network.demand(to.id);
             let watts_at = if watts && from.power.kind == crate::electrical::PowerKind::Dc { from.nominal_voltage() } else { None };
@@ -648,7 +692,7 @@ pub fn boundary_lines(p: &Project, scope: Id, mode: Option<&Mode>, watts: bool, 
             };
             format!(" · {value}")
         } else { String::new() };
-        Some(format!("{direction} · {} → {}{value}", p.port_label(from), p.port_label(to)))
+        Some(format!("{direction} · {} → {}{net_tag}{value}", p.port_label(from), p.port_label(to)))
     }).collect()
 }
 

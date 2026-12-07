@@ -79,7 +79,7 @@ pub fn evaluate(project: &Project) -> Vec<Finding> {
                 _ => {}
             }
         }
-        if c.active && (c.supplies.is_empty() || c.supplies.iter().any(|id| !project.bindings.iter().any(|b| b.target == *id))) {
+        if c.active && (c.supplies.is_empty() || c.supplies.iter().any(|id| project.effective_power_provider(*id).is_none())) {
             if status != Status::Fail { status = Status::Open; }
             evidence.push("An active converter needs declared, connected supply inputs. Their individual power checks still apply.".into());
         }
@@ -353,5 +353,49 @@ mod tests {
         assert!(evaluate(&p).iter().any(|f|f.subject==Subject::Port(id)&&f.status==Status::Fail));
         assert_eq!(p.port(id).unwrap().signal_spec.as_ref().unwrap().values[&Parameter::VoltageMax],5_000_000);
         p.validate()
+    }
+
+    #[test]
+    fn active_signal_conversion_accepts_power_net_supply() -> crate::model::Result<()> {
+        let mut p = Project::new();
+        let psu = p.add_block(crate::model::Role::Power, "3V3 Supply".into(), false)?;
+        let src = p.add_block(crate::model::Role::Input, "Sensor".into(), false)?;
+        let amp = p.add_block(crate::model::Role::Custom, "Buffer".into(), false)?;
+
+        let mut rail = Port::new(psu, PortKind::Rail);
+        rail.name = "3V3".into();
+        rail.power_net = "+3V3".into();
+        rail.min_uv = Some(3_300_000);
+        rail.max_uv = Some(3_300_000);
+        p.set_port(rail)?;
+
+        let mut vdd = Port::new(amp, PortKind::Load);
+        vdd.name = "VDD".into();
+        vdd.power_net = "+3V3".into();
+        vdd.min_uv = Some(3_000_000);
+        vdd.max_uv = Some(3_600_000);
+        let vdd_id = p.set_port(vdd)?;
+
+        let mut sig_out = Port::new(src, PortKind::SignalOut);
+        sig_out.signal_spec = Some(crate::signal::Spec { kind: Kind::AnalogVoltage, ..Default::default() });
+        let sig_out_id = p.set_port(sig_out)?;
+        let mut sig_in = Port::new(amp, PortKind::SignalIn);
+        sig_in.signal_spec = Some(crate::signal::Spec { kind: Kind::AnalogVoltage, ..Default::default() });
+        let sig_in_id = p.set_port(sig_in)?;
+        let mut buf_out = Port::new(amp, PortKind::SignalOut);
+        buf_out.signal_spec = Some(crate::signal::Spec { kind: Kind::AnalogVoltage, ..Default::default() });
+        let buf_out_id = p.set_port(buf_out)?;
+        p.connect(sig_out_id, sig_in_id)?;
+
+        let mut ch = interfaces::Channel::new(amp, sig_in_id, buf_out_id, interfaces::ConversionKind::Buffer);
+        ch.id = p.allocate()?;
+        ch.active = true;
+        ch.supplies = vec![vdd_id];
+        p.interfaces.channels.push(ch);
+        p.validate()?;
+
+        let finding = evaluate(&p).into_iter().find(|f| f.subject == Subject::Block(amp)).expect("conversion finding");
+        assert!(!finding.evidence.iter().any(|line| line.contains("connected supply inputs")));
+        Ok(())
     }
 }

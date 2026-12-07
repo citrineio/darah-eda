@@ -281,13 +281,27 @@ pub(crate) fn placements(ports: &[&Port]) -> HashMap<Id, crate::interfaces::Port
     let mut result = HashMap::new(); let mut occupied = std::collections::HashSet::new();
     for port in ports.iter().filter(|p| p.layout.is_some()) {
         let mut position = port.layout.unwrap();
-        while !occupied.insert((position.edge as u8, position.slot)) { position.slot = position.slot.saturating_add(1); }
+        while !occupied.insert((position.edge as u8, position.slot)) {
+            let Some(next) = position.slot.checked_add(1) else { break };
+            position.slot = next;
+        }
         result.insert(port.id, position);
     }
     for port in ports.iter().filter(|p| p.layout.is_none()) {
-        let edge = match port.kind { PortKind::SignalIn => Edge::Left, PortKind::SignalOut => Edge::Right, PortKind::Load => Edge::Top, PortKind::Rail => Edge::Bottom };
-        let mut slot = 0;
-        while !occupied.insert((edge as u8, slot)) { slot += 1; }
+        let edge = match port.kind {
+            PortKind::SignalIn => Edge::Left,
+            PortKind::SignalOut => Edge::Right,
+            PortKind::Load | PortKind::Rail => Edge::Bottom,
+        };
+        // Place default power ports along the bottom-left edge starting two grids
+        // from the left border (slot 1 = 2 * PORT_GRID), spaced two grids apart so
+        // directional power-net bus symbols do not collide.
+        let mut slot = if port.kind.power() { 1 } else { 0 };
+        let step = if port.kind.power() { 2 } else { 1 };
+        while !occupied.insert((edge as u8, slot)) {
+            let Some(next) = slot.checked_add(step) else { break };
+            slot = next;
+        }
         result.insert(port.id, PortPosition { edge, slot });
     }
     result
@@ -777,10 +791,24 @@ impl Diagram {
             .chain(project.subsystems.iter().map(subsystem_rect))
             .reduce(|bounds, rect| bounds.union(rect)).unwrap_or(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 200.0)));
         let initial_anchors = port_anchors(&cards);
-        let bounds = project.bindings.iter().filter_map(|wire| wire_path(project, &initial_anchors, wire))
+        let mut bounds = project.bindings.iter().filter_map(|wire| wire_path(project, &initial_anchors, wire))
             .flat_map(|(points, _)| points).fold(bounds, |bounds, point| {
                 bounds.union(Rect::from_min_max(point, point))
             });
+        for (_, card, ports) in &cards {
+            let map = placements(ports);
+            for port in ports.iter().filter(|p| p.kind.power() && !p.power_net.trim().is_empty()) {
+                let pos = map[&port.id];
+                let anchor = port_point(*card, pos);
+                let extent = match pos.edge {
+                    crate::interfaces::Edge::Left => egui::vec2(-64.0, 0.0),
+                    crate::interfaces::Edge::Right => egui::vec2(64.0, 0.0),
+                    crate::interfaces::Edge::Top => egui::vec2(0.0, -52.0),
+                    crate::interfaces::Edge::Bottom => egui::vec2(0.0, 52.0),
+                };
+                bounds = bounds.union(Rect::from_two_pos(anchor, anchor + extent));
+            }
+        }
         let arrangement = if let Some(axis) = distribution {
             let selected = cards.iter().filter(|(block, _, _)| self.selected_blocks.contains(&block.id))
                 .map(|(block, card, _)| (block.id, *card)).collect();
@@ -1625,5 +1653,48 @@ mod canvas_gesture_tests {
         assert!(canvas.diagram.drag.is_none());
         assert!(!canvas.diagram.primary_edit);
         Ok(())
+    }
+
+    #[test]
+    fn default_blocks_place_power_ports_on_bottom_left_two_grids_from_edge() -> crate::model::Result<()> {
+        use crate::interfaces::Edge;
+
+        let mut project = Project::new();
+        for role in [Role::Input, Role::Output, Role::Processing, Role::Power] {
+            project.add_block(role, format!("Default {}", role.label()), true)?;
+        }
+        project.add_power_converter("Buck".into(), crate::power::Kind::Buck)?;
+
+        for (block, card, ports) in layout(&project) {
+            let map = placements(&ports);
+            let power_ports: Vec<_> = ports.iter().filter(|p| p.kind.power()).collect();
+            assert!(!power_ports.is_empty(), "{} should have starter power port(s)", block.name);
+            for (index, port) in power_ports.iter().enumerate() {
+                let pos = map[&port.id];
+                assert_eq!(pos.edge, Edge::Bottom, "{} / {} should be on bottom edge", block.name, port.name);
+                let point = port_point(card, pos);
+                assert_eq!(point.y, card.bottom());
+                if index == 0 {
+                    assert_eq!(pos.slot, 1, "first power port should start two grids from left edge");
+                    assert_eq!(point.x, card.left() + 2.0 * PORT_GRID);
+                } else {
+                    assert!(point.x > card.left() + 2.0 * PORT_GRID);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn placements_terminates_when_ports_collide_at_max_slot() {
+        use crate::interfaces::{Edge, PortPosition};
+        let mut p1 = Port::new(1, PortKind::Load);
+        p1.id = 1;
+        p1.layout = Some(PortPosition { edge: Edge::Bottom, slot: u16::MAX });
+        let mut p2 = Port::new(1, PortKind::Load);
+        p2.id = 2;
+        p2.layout = Some(PortPosition { edge: Edge::Bottom, slot: u16::MAX });
+        let map = placements(&[&p1, &p2]);
+        assert_eq!(map.len(), 2);
     }
 }

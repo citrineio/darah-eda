@@ -1,7 +1,7 @@
 use crate::{
     diagram::{layout, placements, port_anchors, port_point, subsystem_rect, wire_path},
     interfaces::Edge,
-    model::{Project, Result},
+    model::{PortKind, Project, Result},
     spec::{self, Data, Target},
     storage,
 };
@@ -105,6 +105,20 @@ fn diagram(project: &Project) -> String {
     for point in routes.iter().flat_map(|(path, _)| path) {
         bounds = bounds.union(Rect::from_min_max(*point, *point));
     }
+    for (_, card, ports) in &cards {
+        let map = placements(ports);
+        for port in ports.iter().filter(|p| p.kind.power() && !p.power_net.trim().is_empty()) {
+            let pos = map[&port.id];
+            let anchor = port_point(*card, pos);
+            let extent = match pos.edge {
+                Edge::Left => eframe::egui::vec2(-64.0, 0.0),
+                Edge::Right => eframe::egui::vec2(64.0, 0.0),
+                Edge::Top => eframe::egui::vec2(0.0, -52.0),
+                Edge::Bottom => eframe::egui::vec2(0.0, 52.0),
+            };
+            bounds = bounds.union(Rect::from_two_pos(anchor, anchor + extent));
+        }
+    }
     if cards.is_empty() && project.subsystems.is_empty() {
         bounds = Rect::from_min_max(Pos2::ZERO, eframe::egui::pos2(420.0, 120.0));
     }
@@ -145,10 +159,33 @@ fn diagram(project: &Project) -> String {
             let point = port_point(card, position);
             let color = if port.kind.power() { "#167452" } else { "#255caa" };
             let _ = writeln!(out, r#"<circle cx="{}" cy="{}" r="4" fill="{color}"/>"#, point.x, point.y);
+            let has_power_net = port.kind.power() && !port.power_net.trim().is_empty();
+            if has_power_net {
+                let (ox, oy, net_align, tx_off, ty_off) = match position.edge {
+                    Edge::Left => (-1.0, 0.0, "end", -5.0, 4.0),
+                    Edge::Right => (1.0, 0.0, "start", 5.0, 4.0),
+                    Edge::Top => (0.0, -1.0, "middle", 0.0, -5.0),
+                    Edge::Bottom => (0.0, 1.0, "middle", 0.0, 13.0),
+                };
+                let (px, py) = (-oy, ox);
+                let (sx, sy) = (point.x + ox * 14.0, point.y + oy * 14.0);
+                let _ = writeln!(out, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="1.8"/>"#,
+                    point.x, point.y, sx, sy);
+                let (tip, base) = if port.kind == PortKind::Rail {
+                    ((sx + ox * 10.0, sy + oy * 10.0), (sx, sy))
+                } else {
+                    ((sx, sy), (sx + ox * 10.0, sy + oy * 10.0))
+                };
+                let _ = writeln!(out, r#"<polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="{color}"/>"#,
+                    tip.0, tip.1, base.0 + px * 6.0, base.1 + py * 6.0, base.0 - px * 6.0, base.1 - py * 6.0);
+                text(&mut out, sx + ox * 10.0 + tx_off, sy + oy * 10.0 + ty_off, 11, net_align, port.power_net.trim());
+            }
             let siblings = positions.values().filter(|other| other.edge == position.edge).count();
             let (dx, dy, align, limit) = match position.edge {
                 Edge::Left => (9.0, 4.0, "start", ((card.width() / 2.0 - 15.0) / 7.0) as usize),
                 Edge::Right => (-9.0, 4.0, "end", ((card.width() / 2.0 - 15.0) / 7.0) as usize),
+                Edge::Top if has_power_net => (0.0, 16.0, "middle", if siblings > 1 { 4 } else { 24 }),
+                Edge::Bottom if has_power_net => (0.0, -8.0, "middle", if siblings > 1 { 4 } else { 24 }),
                 Edge::Top => (0.0, -9.0, "middle", if siblings > 1 { 4 } else { 24 }),
                 Edge::Bottom => (0.0, 17.0, "middle", if siblings > 1 { 4 } else { 24 }),
             };
@@ -309,6 +346,8 @@ mod tests {
         assert!(rendered.contains("Design &amp; review &lt;draft&gt;"));
         assert!(rendered.contains("width=\"375\""));
         assert!(rendered.contains("<polyline "));
+        assert!(rendered.contains("+3V3"));
+        assert!(rendered.contains("<polygon "));
         Ok(())
     }
 

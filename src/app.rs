@@ -194,7 +194,11 @@ pub struct Darah {
 
 impl Darah {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<&Path>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
+        Self::new_with_ctx(&cc.egui_ctx, path)
+    }
+
+    fn new_with_ctx(ctx: &egui::Context, path: Option<&Path>) -> Self {
+        let mut style = (*ctx.style()).clone();
         let visuals = &mut style.visuals;
         visuals.panel_fill = Color32::from_rgb(23, 31, 41);
         visuals.window_fill = Color32::from_rgb(29, 39, 51);
@@ -208,7 +212,7 @@ impl Darah {
         style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.spacing.scroll.bar_width = 12.0;
         style.interaction.selectable_labels = true;
-        cc.egui_ctx.set_style(style);
+        ctx.set_style(style);
         let project = Project::new();
         let mut app = Self {
             #[cfg(target_os = "linux")]
@@ -1492,8 +1496,10 @@ impl Darah {
                                 Subject::Rail(rail) => {
                                     if ui.button("Fix here · currents").clicked() { fix_rail = Some(rail); }
                                 }
-                                Subject::Port(port) if self.project.port(port).is_some_and(|p| p.required)
-                                    && self.project.bindings.iter().all(|b| b.source != port && b.target != port) =>
+                                Subject::Port(port) if self.project.port(port).is_some_and(|p| p.required
+                                    && self.project.bindings.iter().all(|b| b.source != port && b.target != port)
+                                    && (p.kind != PortKind::Load || self.project.effective_power_provider(port).is_none())
+                                    && (p.kind != PortKind::Rail || self.project.effective_rail_loads(port).is_empty())) =>
                                 {
                                     if ui.button("Choose connection…").clicked() { fix_port = Some((index, port)); }
                                 }
@@ -1556,8 +1562,8 @@ impl Darah {
                 switch_port = Some(rail.id);
             }
             egui::ScrollArea::vertical().id_salt("rail_fix_loads").max_height(110.0).show(ui, |ui| {
-                for binding in self.project.bindings.iter().filter(|b| b.source == rail.id) {
-                    if let Some(load) = self.project.port(binding.target) {
+                for load_id in self.project.effective_rail_loads(rail.id) {
+                    if let Some(load) = self.project.port(load_id) {
                         let demand = review::demand_label(network.demand(load.id));
                         let label = format!("{} · {demand}", self.project.port_label(load));
                         if self.project.dedicated_converter_input(load.id) { ui.copyable_weak(label); }
@@ -1714,7 +1720,7 @@ impl Darah {
         let mut open = true;
         let mut picked = None;
         let mut export = None;
-        egui::Window::new("Power review").open(&mut open).default_width(630.0).show(ctx, |ui| {
+        egui::Window::new("Power review").open(&mut open).default_width(840.0).show(ctx, |ui| {
             self.review_scope_picker(ui, "power_scope");
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.power_diagram_view, false, "Budgets");
@@ -1801,196 +1807,105 @@ impl Darah {
     }
 
     fn render_power_diagram(&self, ui: &mut egui::Ui) -> Option<Selection> {
-        use std::collections::{BTreeMap, HashMap};
         let mode = self.mode();
         let network = Network::new(&self.project, mode);
         let nominal = self.power_in_watts.then(|| Network::nominal(&self.project, mode));
-        let in_scope = |block_id: Id| {
-            self.review_scope.is_none_or(|scope| self.project.block_in_scope(block_id, scope))
-        };
-
-        // Collect all blocks that participate in power (have at least one Rail or Load port).
-        let mut power_blocks: Vec<&Block> = self
-            .project
-            .blocks
-            .iter()
-            .filter(|b| in_scope(b.id) && self.project.block_ports(b.id).any(|p| p.kind.power()))
-            .collect();
-        if power_blocks.is_empty() {
+        let layout = build_power_diagram_layout(&self.project, mode, &network, nominal.as_ref(), self.review_scope);
+        if layout.nodes.is_empty() {
             ui.copyable_weak("No power sources, converters, or loads in scope.");
             return None;
         }
-
-        // Compute topological depth of each block in the power tree (0 = root sources, 1+ = downstream).
-        let mut depth: HashMap<Id, usize> = power_blocks.iter().map(|b| (b.id, 0)).collect();
-        let mut edges: Vec<(Id, Id, String, Status, bool)> = Vec::new(); // (from_block, to_block, label, status, is_net)
-
-        for rail in self.project.ports.iter().filter(|p| p.kind == PortKind::Rail && in_scope(p.block)) {
-            let budget = review::rail_budget(&self.project, rail, mode, &network);
-            for load_id in self.project.effective_rail_loads(rail.id) {
-                let Some(load) = self.project.port(load_id) else { continue };
-                if !in_scope(load.block) { continue; }
-                let wired = self.project.bindings.iter().any(|b| b.source == rail.id && b.target == load.id);
-                let compat = crate::rail::fits(rail, load);
-                let edge_status = match compat {
-                    Some(false) => Status::Fail,
-                    None => Status::Open,
-                    Some(true) if budget.status == Status::Fail => Status::Fail,
-                    Some(true) => Status::Pass,
-                };
-                let net_tag = if wired {
-                    rail.name.clone()
-                } else {
-                    format!("net: {}", load.power_net.trim())
-                };
-                edges.push((rail.block, load.block, net_tag, edge_status, !wired));
-            }
-        }
-
-        for _ in 0..power_blocks.len() {
-            let mut changed = false;
-            for (from, to, _, _, _) in &edges {
-                let d_from = depth.get(from).copied().unwrap_or(0);
-                let d_to = depth.get(to).copied().unwrap_or(0);
-                if from != to && d_to <= d_from {
-                    depth.insert(*to, d_from + 1);
-                    changed = true;
-                }
-            }
-            if !changed { break; }
-        }
-
-        let mut layers: BTreeMap<usize, Vec<&Block>> = BTreeMap::new();
-        power_blocks.sort_by_key(|b| (depth.get(&b.id).copied().unwrap_or(0), b.name.clone()));
-        for block in &power_blocks {
-            let d = depth.get(&block.id).copied().unwrap_or(0);
-            layers.entry(d).or_default().push(*block);
-        }
-
-        let card_w = 210.0_f32;
-        let card_h = 84.0_f32;
-        let col_gap = 70.0_f32;
-        let row_gap = 22.0_f32;
-        let pad = 20.0_f32;
-        let cols = layers.len().max(1);
-        let max_rows = layers.values().map(Vec::len).max().unwrap_or(1);
-        let canvas_w = (pad * 2.0 + cols as f32 * card_w + (cols.saturating_sub(1)) as f32 * col_gap).max(580.0);
-        let canvas_h = (pad * 2.0 + max_rows as f32 * card_h + (max_rows.saturating_sub(1)) as f32 * row_gap).max(320.0);
 
         let mut clicked = None;
         egui::ScrollArea::both()
             .id_salt("power_tree_scroll")
             .max_height(480.0)
             .show(ui, |ui| {
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::click());
+                let (rect, response) = ui.allocate_exact_size(layout.size, egui::Sense::click());
+                let origin = rect.min.to_vec2();
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 23, 32));
 
-                let mut rects: HashMap<Id, egui::Rect> = HashMap::new();
-                for (col_idx, (_layer_idx, blocks)) in layers.iter().enumerate() {
-                    let x = rect.left() + pad + col_idx as f32 * (card_w + col_gap);
-                    for (row_idx, block) in blocks.iter().enumerate() {
-                        let y = rect.top() + pad + row_idx as f32 * (card_h + row_gap);
-                        rects.insert(block.id, egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(card_w, card_h)));
-                    }
-                }
-
-                // Draw edges
-                for (from, to, label, status, is_net) in &edges {
-                    let (Some(r_from), Some(r_to)) = (rects.get(from), rects.get(to)) else { continue };
-                    let p1 = egui::pos2(r_from.right(), r_from.center().y);
-                    let p2 = egui::pos2(r_to.left(), r_to.center().y);
-                    let col = status_color(*status);
-                    let mid_x = (p1.x + p2.x) * 0.5;
-                    let pts = [p1, egui::pos2(mid_x, p1.y), egui::pos2(mid_x, p2.y), p2];
-                    if *is_net {
+                // Draw edges (each rail gets its own exit point and non-crossing lane)
+                for edge in &layout.edges {
+                    let col = status_color(edge.status);
+                    let pts: Vec<egui::Pos2> = edge.points.iter().map(|p| *p + origin).collect();
+                    if edge.is_net {
                         for seg in pts.windows(2) {
-                            painter.add(egui::Shape::dashed_line(seg, egui::Stroke::new(1.6_f32, col), 6.0, 4.0));
+                            painter.add(egui::Shape::dashed_line(seg, egui::Stroke::new(1.6_f32, col), 5.0, 3.5));
                         }
                     } else {
                         for seg in pts.windows(2) {
                             painter.line_segment([seg[0], seg[1]], egui::Stroke::new(2.0_f32, col));
                         }
                     }
-                    // Arrowhead at p2
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![p2, p2 + egui::vec2(-7.0, -4.0), p2 + egui::vec2(-7.0, 4.0)],
-                        col,
-                        egui::Stroke::NONE,
-                    ));
-                    painter.text(
-                        egui::pos2(mid_x, (p1.y + p2.y) * 0.5 - 6.0),
-                        egui::Align2::CENTER_BOTTOM,
-                        label,
-                        egui::FontId::proportional(10.0),
-                        col,
-                    );
+                    if edge.start_dot {
+                        if let Some(&p1) = pts.first() {
+                            painter.circle_filled(p1, 3.0, col);
+                        }
+                    }
+                    if edge.arrow {
+                        if let Some(&p2) = pts.last() {
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![p2, p2 + egui::vec2(-7.0, -4.0), p2 + egui::vec2(-7.0, 4.0)],
+                                col,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    }
+                    if !edge.label.is_empty() {
+                        painter.text(
+                            edge.label_pos + origin,
+                            egui::Align2::CENTER_BOTTOM,
+                            &edge.label,
+                            egui::FontId::proportional(10.0),
+                            col,
+                        );
+                    }
+                }
+
+                // Draw junction dots where a single rail fans out to multiple loads
+                for &(pos, status) in &layout.junctions {
+                    painter.circle_filled(pos + origin, 2.8, status_color(status));
                 }
 
                 // Draw block cards
                 let click_pos = response.clicked().then(|| response.interact_pointer_pos()).flatten();
-                for block in &power_blocks {
-                    let card = rects[&block.id];
-                    let selected = self.selected == Selection::Block(block.id);
-                    let rails: Vec<_> = self.project.block_ports(block.id).filter(|p| p.kind == PortKind::Rail).collect();
-                    let loads: Vec<_> = self.project.block_ports(block.id).filter(|p| p.kind == PortKind::Load).collect();
-                    let block_status = rails
-                        .iter()
-                        .map(|r| review::rail_budget(&self.project, r, mode, &network).status)
-                        .min_by_key(|s| match s {
-                            Status::Fail => 0,
-                            Status::Open => 1,
-                            Status::Warning => 2,
-                            Status::Manual => 3,
-                            Status::Pass => 4,
-                        })
-                        .unwrap_or(Status::Pass);
-                    let border = if selected { Color32::WHITE } else { status_color(block_status) };
+                for node in &layout.nodes {
+                    let card = node.rect.translate(origin);
+                    let selected = self.selected == Selection::Block(node.block_id);
+                    let border = if selected { Color32::WHITE } else { status_color(node.status) };
                     painter.rect_filled(card, 5.0, Color32::from_rgb(29, 39, 51));
                     painter.rect_stroke(card, 5.0, egui::Stroke::new(if selected { 2.0_f32 } else { 1.2_f32 }, border), egui::StrokeKind::Inside);
 
-                    let title = if block.part.designator.trim().is_empty() {
-                        block.name.clone()
-                    } else {
-                        format!("{} · {}", block.part.designator.trim(), block.name)
-                    };
                     painter.with_clip_rect(card.shrink(6.0)).text(
                         card.min + egui::vec2(8.0, 6.0),
                         egui::Align2::LEFT_TOP,
-                        title,
+                        &node.title,
                         egui::FontId::proportional(12.5),
                         Color32::WHITE,
                     );
 
-                    let summary = if let Some(rail) = rails.first() {
-                        let bud = review::rail_budget(&self.project, rail, mode, &network);
-                        let watts = nominal.as_ref().and_then(|nom| review::nominal_power_budget(&self.project, rail, mode, nom));
-                        let line = watts.as_ref().map_or(bud.detail.as_str(), |w| w.detail.as_str());
-                        format!("Out: {} · {}", rail.name, line)
-                    } else if let Some(load) = loads.first() {
-                        let d = network.demand(load.id);
-                        format!("In: {} · {}", load.name, review::demand_label(d))
-                    } else {
-                        String::new()
-                    };
-                    painter.with_clip_rect(card.shrink(6.0)).text(
-                        card.min + egui::vec2(8.0, 26.0),
-                        egui::Align2::LEFT_TOP,
-                        summary,
-                        egui::FontId::proportional(10.0),
-                        MUTED,
-                    );
-                    if !block.part.mpn.trim().is_empty() {
+                    for (idx, (line, color)) in node.lines.iter().enumerate() {
+                        painter.with_clip_rect(card.shrink(6.0)).text(
+                            card.min + egui::vec2(8.0, 26.0 + idx as f32 * 16.0),
+                            egui::Align2::LEFT_TOP,
+                            line,
+                            egui::FontId::proportional(10.0),
+                            *color,
+                        );
+                    }
+                    if !node.mpn.is_empty() {
                         painter.with_clip_rect(card.shrink(6.0)).text(
                             egui::pos2(card.left() + 8.0, card.bottom() - 14.0),
                             egui::Align2::LEFT_TOP,
-                            block.part.mpn.trim(),
+                            &node.mpn,
                             egui::FontId::proportional(9.5),
                             ACCENT,
                         );
                     }
                     if click_pos.is_some_and(|p| card.contains(p)) {
-                        clicked = Some(Selection::Block(block.id));
+                        clicked = Some(Selection::Block(node.block_id));
                     }
                 }
             });
@@ -2389,7 +2304,7 @@ impl Darah {
             self.project.block_ports(id).find(|port| port.kind == PortKind::Load).map(|port| port.id)
         });
         let bound = load.is_some_and(|load| {
-            self.project.bindings.iter().any(|binding| binding.source == rail && binding.target == load)
+            self.project.effective_power_provider(load) == Some(rail)
         });
         let budget = self.findings.iter().find(|finding| finding.subject == Subject::Rail(rail));
         let passes = budget.is_some_and(|finding| finding.status == Status::Pass);
@@ -2413,11 +2328,22 @@ impl Darah {
                 }
             }
             (Some(load), false, _) => {
-                ui.copyable_label("2 of 3 · Preview the alert's power connection. Apply it to see the overload in the design checks.");
-                if action_button(ui, "Preview alert → 3V3") {
-                    self.select(Selection::Port(load));
-                    self.connect_from(load);
-                    if let Some(picker) = &mut self.picker { picker.target = Some(rail); }
+                let net = self.project.port(rail)
+                    .map(|port| port.power_net.trim())
+                    .filter(|net| !net.is_empty())
+                    .unwrap_or("+3V3")
+                    .to_owned();
+                ui.copyable_label(format!("2 of 3 · Assign the alert's supply input to power net {net} to see the overload in the design checks."));
+                if action_button(ui, &format!("Assign alert to {net}")) {
+                    let net_name = net.clone();
+                    if self.edit(&format!("Assigned alert supply input to power net {net_name}"), |project| {
+                        let mut port = project.port(load).cloned().ok_or("Alert load port no longer exists.")?;
+                        port.power_net = net_name;
+                        project.set_port(port)?;
+                        Ok(())
+                    }).is_some() {
+                        self.select(Selection::Port(rail));
+                    }
                 }
             }
             (Some(_), true, false) => {
@@ -3045,6 +2971,12 @@ impl eframe::App for Darah {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+}
+
+impl Darah {
+    fn update_ui(&mut self, ctx: &egui::Context) {
         self.poll_live_bridge();
         self.check_disk_changes(ctx);
         #[cfg(target_os = "linux")]
@@ -3339,5 +3271,798 @@ fn unit_picker(ui: &mut egui::Ui, label: &str, symbol: &str, scale: &mut Scale, 
 
 fn matches_search(label: &str, query: &str) -> bool {
     label.to_lowercase().contains(&query.trim().to_lowercase())
+}
+
+struct PowerDiagramNode {
+    block_id: Id,
+    rect: egui::Rect,
+    title: String,
+    lines: Vec<(String, Color32)>,
+    mpn: String,
+    status: Status,
+}
+
+struct PowerDiagramEdge {
+    #[cfg_attr(not(test), allow(dead_code))]
+    rail_id: Id,
+    points: Vec<egui::Pos2>,
+    label: String,
+    label_pos: egui::Pos2,
+    status: Status,
+    is_net: bool,
+    start_dot: bool,
+    arrow: bool,
+}
+
+struct PowerDiagramLayout {
+    size: egui::Vec2,
+    nodes: Vec<PowerDiagramNode>,
+    edges: Vec<PowerDiagramEdge>,
+    junctions: Vec<(egui::Pos2, Status)>,
+}
+
+fn build_power_diagram_layout(
+    project: &Project,
+    mode: Option<&Mode>,
+    network: &Network,
+    nominal: Option<&Network>,
+    review_scope: Option<Id>,
+) -> PowerDiagramLayout {
+    use std::collections::{BTreeMap, HashMap};
+
+    let in_scope = |block_id: Id| {
+        review_scope.is_none_or(|scope| project.block_in_scope(block_id, scope))
+    };
+
+    let power_blocks: Vec<&Block> = project
+        .blocks
+        .iter()
+        .filter(|b| in_scope(b.id) && project.block_ports(b.id).any(|p| p.kind.power()))
+        .collect();
+    if power_blocks.is_empty() {
+        return PowerDiagramLayout {
+            size: egui::vec2(580.0, 320.0),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            junctions: Vec::new(),
+        };
+    }
+
+    struct RawEdge {
+        rail_id: Id,
+        from_block: Id,
+        load_id: Id,
+        to_block: Id,
+        label: String,
+        status: Status,
+        is_net: bool,
+    }
+
+    let mut depth: HashMap<Id, usize> = power_blocks.iter().map(|b| (b.id, 0)).collect();
+    let mut raw_edges: Vec<RawEdge> = Vec::new();
+    for rail in project.ports.iter().filter(|p| p.kind == PortKind::Rail && in_scope(p.block)) {
+        let budget = review::rail_budget(project, rail, mode, network);
+        for load_id in project.effective_rail_loads(rail.id) {
+            let Some(load) = project.port(load_id) else { continue };
+            if !in_scope(load.block) { continue; }
+            let wired = project.bindings.iter().any(|b| b.source == rail.id && b.target == load.id);
+            let compat = crate::rail::fits(rail, load);
+            let status = match compat {
+                Some(false) => Status::Fail,
+                None => Status::Open,
+                Some(true) if budget.status == Status::Fail => Status::Fail,
+                Some(true) => Status::Pass,
+            };
+            let label = if wired {
+                rail.name.clone()
+            } else {
+                format!("net: {}", load.power_net.trim())
+            };
+            raw_edges.push(RawEdge {
+                rail_id: rail.id,
+                from_block: rail.block,
+                load_id: load.id,
+                to_block: load.block,
+                label,
+                status,
+                is_net: !wired,
+            });
+        }
+    }
+
+    for _ in 0..power_blocks.len() {
+        let mut changed = false;
+        for e in &raw_edges {
+            let d_from = depth.get(&e.from_block).copied().unwrap_or(0);
+            let d_to = depth.get(&e.to_block).copied().unwrap_or(0);
+            if e.from_block != e.to_block && d_to <= d_from {
+                depth.insert(e.to_block, d_from + 1);
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+
+    let has_downstream: HashSet<Id> = raw_edges.iter().map(|e| e.from_block).collect();
+    let card_w = 196.0_f32;
+    let row_gap = 20.0_f32;
+    let pad = 20.0_f32;
+
+    // Build per-block summary lines, rail row y-offsets, and heights.
+    let mut block_lines: HashMap<Id, Vec<(String, Color32)>> = HashMap::new();
+    let mut block_status_map: HashMap<Id, Status> = HashMap::new();
+    let mut card_heights: HashMap<Id, f32> = HashMap::new();
+    let mut rail_y_offset: HashMap<Id, f32> = HashMap::new();
+    let mut load_y_offset: HashMap<Id, f32> = HashMap::new();
+
+    for block in &power_blocks {
+        let rails: Vec<_> = project.block_ports(block.id).filter(|p| p.kind == PortKind::Rail).collect();
+        let loads: Vec<_> = project.block_ports(block.id).filter(|p| p.kind == PortKind::Load).collect();
+        let status = rails
+            .iter()
+            .map(|r| review::rail_budget(project, r, mode, network).status)
+            .min_by_key(|s| match s {
+                Status::Fail => 0,
+                Status::Open => 1,
+                Status::Warning => 2,
+                Status::Manual => 3,
+                Status::Pass => 4,
+            })
+            .unwrap_or(Status::Pass);
+        block_status_map.insert(block.id, status);
+
+        let mut lines = Vec::new();
+        if !rails.is_empty() {
+            for (idx, rail) in rails.iter().enumerate() {
+                let bud = review::rail_budget(project, rail, mode, network);
+                let candidates = review::rail_limits(project, rail, mode);
+                let limit = review::effective_limit(&candidates);
+                let metric = if let (Some(nom), Some(voltage)) = (nominal, review::dc_nominal_voltage(rail)) {
+                    let demand = nom.demand(rail.id);
+                    let used = if demand.incomplete && demand.known_ua == 0 {
+                        "unknown".into()
+                    } else {
+                        let value = review::nominal_watts(voltage, demand.known_ua);
+                        if demand.incomplete { format!("≥ {value}") } else { value }
+                    };
+                    let avail = limit.map_or_else(|| "—".into(), |ua| review::nominal_watts(voltage, u128::from(ua)));
+                    format!("{used} / {avail}")
+                } else {
+                    let used = review::demand_label(network.demand(rail.id));
+                    let avail = limit.map_or_else(|| "—".into(), |ua| Scale::for_value(u128::from(ua)).display(u128::from(ua), "A"));
+                    format!("{used} / {avail}")
+                };
+                let color = if bud.status == Status::Pass { MUTED } else { status_color(bud.status) };
+                lines.push((format!("Out {} · {metric}", rail.name), color));
+                rail_y_offset.insert(rail.id, 26.0 + idx as f32 * 16.0 + 6.5);
+            }
+            for (idx, load) in loads.iter().enumerate() {
+                load_y_offset.insert(load.id, 26.0 + idx as f32 * 16.0 + 6.5);
+            }
+        } else {
+            for (idx, load) in loads.iter().enumerate() {
+                let d = network.demand(load.id);
+                lines.push((format!("In {} · {}", load.name, review::demand_label(d)), MUTED));
+                load_y_offset.insert(load.id, 26.0 + idx as f32 * 16.0 + 6.5);
+            }
+        }
+        let has_mpn = !block.part.mpn.trim().is_empty();
+        let rows = lines.len().max(loads.len()).max(1);
+        let h = (38.0 + rows as f32 * 16.0 + if has_mpn { 16.0 } else { 10.0 }).max(70.0);
+        card_heights.insert(block.id, h);
+        block_lines.insert(block.id, lines);
+    }
+
+    // Group blocks by depth layer and order each layer by upstream source-rail y-position
+    // (barycenter) to prevent line crossings between separate rails.
+    let mut layers_by_depth: BTreeMap<usize, Vec<&Block>> = BTreeMap::new();
+    for block in &power_blocks {
+        let d = depth.get(&block.id).copied().unwrap_or(0);
+        layers_by_depth.entry(d).or_default().push(*block);
+    }
+    let layer_keys: Vec<usize> = layers_by_depth.keys().copied().collect();
+    let col_index: HashMap<usize, usize> = layer_keys.iter().enumerate().map(|(i, &d)| (d, i)).collect();
+
+    let mut block_top_y: HashMap<Id, f32> = HashMap::new();
+    let mut ordered_layers: Vec<Vec<&Block>> = Vec::with_capacity(layer_keys.len());
+
+    for (col_idx, &layer_depth) in layer_keys.iter().enumerate() {
+        let mut blocks = layers_by_depth.remove(&layer_depth).unwrap_or_default();
+        if col_idx == 0 {
+            blocks.sort_by(|a, b| {
+                has_downstream.contains(&b.id)
+                    .cmp(&has_downstream.contains(&a.id))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        } else {
+            blocks.sort_by(|a, b| {
+                let bary = |id: Id| -> f32 {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0usize;
+                    for e in raw_edges.iter().filter(|e| e.to_block == id) {
+                        if let Some(&top) = block_top_y.get(&e.from_block) {
+                            let off = rail_y_offset.get(&e.rail_id).copied().unwrap_or(32.5);
+                            sum += top + off;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 { sum / count as f32 } else { f32::MAX }
+                };
+                bary(a.id)
+                    .total_cmp(&bary(b.id))
+                    .then_with(|| has_downstream.contains(&b.id).cmp(&has_downstream.contains(&a.id)))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+
+        // For multi-load leaf blocks, align load rows to match incoming upstream rail order:
+        // top-corridor skip edges first, normal adjacent-column edges by upstream rail y,
+        // and bottom-corridor skip edges last so skip corridors never cross adjacent entries.
+        for block in &blocks {
+            let has_rails = project.block_ports(block.id).any(|p| p.kind == PortKind::Rail);
+            if !has_rails {
+                let mut loads: Vec<_> = project.block_ports(block.id).filter(|p| p.kind == PortKind::Load).collect();
+                if loads.len() > 1 {
+                    loads.sort_by(|a, b| {
+                        let rank = |load_id: Id| -> (u8, f32) {
+                            let Some(e) = raw_edges.iter().find(|e| e.load_id == load_id) else {
+                                return (1, f32::MAX);
+                            };
+                            let cf = col_index[&depth[&e.from_block]];
+                            let ct = col_index[&depth[&e.to_block]];
+                            let up_y = block_top_y.get(&e.from_block)
+                                .map(|&top| top + rail_y_offset.get(&e.rail_id).copied().unwrap_or(32.5))
+                                .unwrap_or(f32::MAX);
+                            if ct > cf + 1 {
+                                let has_lower_adj = raw_edges.iter().any(|other| {
+                                    other.from_block == e.from_block
+                                        && col_index[&depth[&other.to_block]] == cf + 1
+                                        && rail_y_offset.get(&other.rail_id).copied().unwrap_or(32.5)
+                                            > rail_y_offset.get(&e.rail_id).copied().unwrap_or(32.5) + 0.5
+                                });
+                                (if has_lower_adj { 0 } else { 2 }, up_y)
+                            } else {
+                                (1, up_y)
+                            }
+                        };
+                        let ra = rank(a.id);
+                        let rb = rank(b.id);
+                        ra.0.cmp(&rb.0)
+                            .then_with(|| ra.1.total_cmp(&rb.1))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    let mut lines = Vec::with_capacity(loads.len());
+                    for (idx, load) in loads.iter().enumerate() {
+                        let d = network.demand(load.id);
+                        lines.push((format!("In {} · {}", load.name, review::demand_label(d)), MUTED));
+                        load_y_offset.insert(load.id, 26.0 + idx as f32 * 16.0 + 6.5);
+                    }
+                    block_lines.insert(block.id, lines);
+                }
+            }
+        }
+
+        let mut y = pad;
+        for block in &blocks {
+            block_top_y.insert(block.id, y);
+            y += card_heights[&block.id] + row_gap;
+        }
+        ordered_layers.push(blocks);
+    }
+
+    // Compute per-channel width dynamically based on how many separate rails need lanes.
+    let cols = ordered_layers.len();
+    let lane_start = 14.0_f32;
+    let lane_step = 12.0_f32;
+    let label_space = 64.0_f32;
+    let mut channel_gaps = vec![88.0_f32; cols.saturating_sub(1)];
+    for c in 0..cols.saturating_sub(1) {
+        let mut distinct_rails = HashSet::new();
+        for e in &raw_edges {
+            let cf = col_index[&depth[&e.from_block]];
+            let ct = col_index[&depth[&e.to_block]];
+            if cf == c && ct == c + 1 {
+                distinct_rails.insert(e.rail_id);
+            }
+        }
+        let lanes = distinct_rails.len();
+        let needed = lane_start + lanes.saturating_sub(1) as f32 * lane_step + label_space;
+        channel_gaps[c] = needed.max(88.0);
+    }
+
+    let mut col_x = Vec::with_capacity(cols);
+    let mut x = pad;
+    for c in 0..cols {
+        col_x.push(x);
+        x += card_w;
+        if c < channel_gaps.len() {
+            x += channel_gaps[c];
+        }
+    }
+    let total_w = (x + pad).max(580.0);
+
+    let mut rects: HashMap<Id, egui::Rect> = HashMap::new();
+    let mut max_card_bottom = pad;
+    for (c, blocks) in ordered_layers.iter().enumerate() {
+        for block in blocks {
+            let top = block_top_y[&block.id];
+            let h = card_heights[&block.id];
+            let rect = egui::Rect::from_min_size(egui::pos2(col_x[c], top), egui::vec2(card_w, h));
+            max_card_bottom = max_card_bottom.max(rect.bottom());
+            rects.insert(block.id, rect);
+        }
+    }
+
+    let mut rendered_edges: Vec<PowerDiagramEdge> = Vec::new();
+    let mut junctions: Vec<(egui::Pos2, Status)> = Vec::new();
+
+    // Route adjacent-column channels with one dedicated non-crossing lane per rail.
+    for c in 0..cols.saturating_sub(1) {
+        let col_right = col_x[c] + card_w;
+        let next_left = col_x[c + 1];
+
+        let mut by_rail: BTreeMap<Id, Vec<&RawEdge>> = BTreeMap::new();
+        for e in &raw_edges {
+            let cf = col_index[&depth[&e.from_block]];
+            let ct = col_index[&depth[&e.to_block]];
+            if cf == c && ct == c + 1 {
+                by_rail.entry(e.rail_id).or_default().push(e);
+            }
+        }
+
+        struct RailGroup<'a> {
+            rail_id: Id,
+            src_y: f32,
+            targets: Vec<(f32, &'a RawEdge)>,
+        }
+
+        let mut straight: Vec<RailGroup<'_>> = Vec::new();
+        let mut going_down: Vec<RailGroup<'_>> = Vec::new();
+        let mut going_up: Vec<RailGroup<'_>> = Vec::new();
+
+        for (rail_id, list) in by_rail {
+            let Some(first) = list.first() else { continue };
+            let Some(r_from) = rects.get(&first.from_block) else { continue };
+            let src_y = r_from.top() + rail_y_offset.get(&rail_id).copied().unwrap_or(r_from.height() * 0.5);
+            let mut targets: Vec<(f32, &RawEdge)> = list
+                .into_iter()
+                .filter_map(|e| {
+                    let r_to = rects.get(&e.to_block)?;
+                    let dst_y = r_to.top() + load_y_offset.get(&e.load_id).copied().unwrap_or(r_to.height() * 0.5);
+                    Some((dst_y, e))
+                })
+                .collect();
+            if targets.is_empty() { continue; }
+            targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            if targets.len() == 1 && (targets[0].0 - src_y).abs() <= 1.0 {
+                straight.push(RailGroup { rail_id, src_y, targets });
+            } else {
+                let avg_y = targets.iter().map(|(y, _)| *y).sum::<f32>() / targets.len() as f32;
+                if avg_y >= src_y {
+                    going_down.push(RailGroup { rail_id, src_y, targets });
+                } else {
+                    going_up.push(RailGroup { rail_id, src_y, targets });
+                }
+            }
+        }
+
+        // Crossing-free orthogonal lane ordering:
+        // - Rails routing DOWN turn leftmost when starting lower (descending src_y)
+        // - Rails routing UP turn leftmost when starting higher (ascending src_y)
+        going_down.sort_by(|a, b| b.src_y.total_cmp(&a.src_y));
+        going_up.sort_by(|a, b| a.src_y.total_cmp(&b.src_y));
+
+        let laned: Vec<RailGroup<'_>> = going_down.into_iter().chain(going_up).collect();
+        let max_lane_x = if laned.is_empty() {
+            col_right
+        } else {
+            col_right + lane_start + (laned.len() - 1) as f32 * lane_step
+        };
+        let entry_label_x = (max_lane_x + next_left - 7.0) * 0.5;
+
+        let straight_label_x = if laned.is_empty() {
+            (col_right + next_left - 7.0) * 0.5
+        } else {
+            entry_label_x
+        };
+        for group in straight {
+            let (dst_y, e) = group.targets[0];
+            let p1 = egui::pos2(col_right, group.src_y);
+            let p2 = egui::pos2(next_left, dst_y);
+            rendered_edges.push(PowerDiagramEdge {
+                rail_id: group.rail_id,
+                points: vec![p1, p2],
+                label: e.label.clone(),
+                label_pos: egui::pos2(straight_label_x, dst_y - 4.0),
+                status: e.status,
+                is_net: e.is_net,
+                start_dot: true,
+                arrow: true,
+            });
+        }
+
+        for (lane_idx, group) in laned.into_iter().enumerate() {
+            let mid_x = col_right + lane_start + lane_idx as f32 * lane_step;
+            let p1 = egui::pos2(col_right, group.src_y);
+            if group.targets.len() == 1 {
+                let (dst_y, e) = group.targets[0];
+                let p2 = egui::pos2(next_left, dst_y);
+                rendered_edges.push(PowerDiagramEdge {
+                    rail_id: group.rail_id,
+                    points: vec![p1, egui::pos2(mid_x, p1.y), egui::pos2(mid_x, p2.y), p2],
+                    label: e.label.clone(),
+                    label_pos: egui::pos2(entry_label_x, dst_y - 4.0),
+                    status: e.status,
+                    is_net: e.is_net,
+                    start_dot: true,
+                    arrow: true,
+                });
+            } else {
+                // Single rail feeding multiple loads: draw its dedicated trunk once and branch cleanly.
+                let min_y = group.targets.iter().map(|(y, _)| *y).fold(group.src_y, f32::min);
+                let max_y = group.targets.iter().map(|(y, _)| *y).fold(group.src_y, f32::max);
+                let worst = group.targets.iter().map(|(_, e)| e.status).min_by_key(|s| match s {
+                    Status::Fail => 0,
+                    Status::Open => 1,
+                    Status::Warning => 2,
+                    Status::Manual => 3,
+                    Status::Pass => 4,
+                }).unwrap_or(Status::Pass);
+                let is_net = group.targets.iter().any(|(_, e)| e.is_net);
+
+                // Source stub + single vertical trunk for this rail
+                rendered_edges.push(PowerDiagramEdge {
+                    rail_id: group.rail_id,
+                    points: vec![p1, egui::pos2(mid_x, p1.y)],
+                    label: String::new(),
+                    label_pos: egui::Pos2::ZERO,
+                    status: worst,
+                    is_net,
+                    start_dot: true,
+                    arrow: false,
+                });
+                rendered_edges.push(PowerDiagramEdge {
+                    rail_id: group.rail_id,
+                    points: vec![egui::pos2(mid_x, min_y), egui::pos2(mid_x, max_y)],
+                    label: String::new(),
+                    label_pos: egui::Pos2::ZERO,
+                    status: worst,
+                    is_net,
+                    start_dot: false,
+                    arrow: false,
+                });
+                junctions.push((egui::pos2(mid_x, p1.y), worst));
+                for (dst_y, e) in group.targets {
+                    let p2 = egui::pos2(next_left, dst_y);
+                    if dst_y > min_y + 0.5 && dst_y < max_y - 0.5 {
+                        junctions.push((egui::pos2(mid_x, dst_y), e.status));
+                    }
+                    rendered_edges.push(PowerDiagramEdge {
+                        rail_id: group.rail_id,
+                        points: vec![egui::pos2(mid_x, dst_y), p2],
+                        label: e.label.clone(),
+                        label_pos: egui::pos2(entry_label_x, dst_y - 4.0),
+                        status: e.status,
+                        is_net: e.is_net,
+                        start_dot: false,
+                        arrow: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // Route any skip-column edges cleanly along a dedicated top or bottom corridor
+    // outside the adjacent channel lanes so they never cross intermediate cards or stubs.
+    let mut skip_edges: Vec<&RawEdge> = raw_edges
+        .iter()
+        .filter(|e| col_index[&depth[&e.to_block]] > col_index[&depth[&e.from_block]] + 1)
+        .collect();
+    let mut skip_bottom = max_card_bottom;
+    if !skip_edges.is_empty() {
+        skip_edges.sort_by_key(|e| (col_index[&depth[&e.from_block]], e.rail_id, e.load_id));
+        let mut top_skips = Vec::new();
+        let mut bottom_skips = Vec::new();
+        for e in skip_edges {
+            let cf = col_index[&depth[&e.from_block]];
+            let Some(r_from) = rects.get(&e.from_block) else { continue };
+            let src_y = r_from.top() + rail_y_offset.get(&e.rail_id).copied().unwrap_or(r_from.height() * 0.5);
+            let has_lower_adj = raw_edges.iter().any(|other| {
+                other.from_block == e.from_block
+                    && col_index[&depth[&other.to_block]] == cf + 1
+                    && rects.get(&other.from_block).is_some_and(|r| {
+                        r.top() + rail_y_offset.get(&other.rail_id).copied().unwrap_or(r.height() * 0.5) > src_y + 0.5
+                    })
+            });
+            if has_lower_adj {
+                top_skips.push(e);
+            } else {
+                bottom_skips.push(e);
+            }
+        }
+        if !top_skips.is_empty() {
+            let skip_top_shift = top_skips.len() as f32 * 18.0 + 10.0;
+            for rect in rects.values_mut() {
+                *rect = rect.translate(egui::vec2(0.0, skip_top_shift));
+            }
+            for edge in &mut rendered_edges {
+                for p in &mut edge.points { p.y += skip_top_shift; }
+                edge.label_pos.y += skip_top_shift;
+            }
+            for (pos, _) in &mut junctions { pos.y += skip_top_shift; }
+            max_card_bottom += skip_top_shift;
+            skip_bottom = max_card_bottom;
+        }
+        for (idx, e) in top_skips.into_iter().enumerate() {
+            let (Some(r_from), Some(r_to)) = (rects.get(&e.from_block), rects.get(&e.to_block)) else { continue };
+            let p1 = egui::pos2(r_from.right(), r_from.top() + rail_y_offset.get(&e.rail_id).copied().unwrap_or(r_from.height() * 0.5));
+            let p2 = egui::pos2(r_to.left(), r_to.top() + load_y_offset.get(&e.load_id).copied().unwrap_or(r_to.height() * 0.5));
+            let start_x = r_from.right() + 8.0 + idx as f32 * 8.0;
+            let end_x = r_to.left() - 12.0 - idx as f32 * 8.0;
+            let corridor_y = pad + idx as f32 * 18.0;
+            rendered_edges.push(PowerDiagramEdge {
+                rail_id: e.rail_id,
+                points: vec![
+                    p1,
+                    egui::pos2(start_x, p1.y),
+                    egui::pos2(start_x, corridor_y),
+                    egui::pos2(end_x, corridor_y),
+                    egui::pos2(end_x, p2.y),
+                    p2,
+                ],
+                label: e.label.clone(),
+                label_pos: egui::pos2((start_x + end_x) * 0.5, corridor_y - 3.0),
+                status: e.status,
+                is_net: e.is_net,
+                start_dot: true,
+                arrow: true,
+            });
+        }
+        for (idx, e) in bottom_skips.into_iter().enumerate() {
+            let (Some(r_from), Some(r_to)) = (rects.get(&e.from_block), rects.get(&e.to_block)) else { continue };
+            let p1 = egui::pos2(r_from.right(), r_from.top() + rail_y_offset.get(&e.rail_id).copied().unwrap_or(r_from.height() * 0.5));
+            let p2 = egui::pos2(r_to.left(), r_to.top() + load_y_offset.get(&e.load_id).copied().unwrap_or(r_to.height() * 0.5));
+            let start_x = r_from.right() + 8.0 + idx as f32 * 8.0;
+            let end_x = r_to.left() - 12.0 - idx as f32 * 8.0;
+            let corridor_y = max_card_bottom + 18.0 + idx as f32 * 18.0;
+            skip_bottom = skip_bottom.max(corridor_y + 12.0);
+            rendered_edges.push(PowerDiagramEdge {
+                rail_id: e.rail_id,
+                points: vec![
+                    p1,
+                    egui::pos2(start_x, p1.y),
+                    egui::pos2(start_x, corridor_y),
+                    egui::pos2(end_x, corridor_y),
+                    egui::pos2(end_x, p2.y),
+                    p2,
+                ],
+                label: e.label.clone(),
+                label_pos: egui::pos2((start_x + end_x) * 0.5, corridor_y - 3.0),
+                status: e.status,
+                is_net: e.is_net,
+                start_dot: true,
+                arrow: true,
+            });
+        }
+    }
+
+    let nodes: Vec<PowerDiagramNode> = ordered_layers
+        .into_iter()
+        .flatten()
+        .map(|block| {
+            let title = if block.part.designator.trim().is_empty() {
+                block.name.clone()
+            } else {
+                format!("{} · {}", block.part.designator.trim(), block.name)
+            };
+            PowerDiagramNode {
+                block_id: block.id,
+                rect: rects[&block.id],
+                title,
+                lines: block_lines.remove(&block.id).unwrap_or_default(),
+                mpn: block.part.mpn.trim().to_owned(),
+                status: block_status_map[&block.id],
+            }
+        })
+        .collect();
+
+    PowerDiagramLayout {
+        size: egui::vec2(total_w, (skip_bottom + pad).max(320.0)),
+        nodes,
+        edges: rendered_edges,
+        junctions,
+    }
+}
+
+#[cfg(test)]
+mod file_menu_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+
+    fn find_text_rect(output: &egui::FullOutput, needle: &str) -> Option<Rect> {
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == needle {
+                    return Some(text.galley.rect.translate(text.pos.to_vec2()));
+                }
+            }
+        }
+        None
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut Darah, events: Vec<Event>) -> egui::FullOutput {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        }, |ctx| app.update_ui(ctx))
+    }
+
+    fn click(ctx: &egui::Context, app: &mut Darah, pos: Pos2) -> egui::FullOutput {
+        run_frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        run_frame(ctx, app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let out = run_frame(ctx, app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        let out2 = run_frame(ctx, app, vec![]);
+        let _ = out;
+        out2
+    }
+
+    #[test]
+    fn file_menu_stays_interactive_across_multiple_examples() {
+        let ctx = egui::Context::default();
+        let mut app = Darah::new_with_ctx(&ctx, None);
+        let mut out = run_frame(&ctx, &mut app, vec![]);
+
+        for (item_label, expected_title) in [
+            ("Load environment monitor", "Environment monitor"),
+            ("Load operating modes demo", "Environment monitor · operating modes"),
+            ("Load cascaded power example", "Cascaded power tree"),
+            ("Load PMIC example", "Multi-output PMIC"),
+            ("Load desk monitor specification example", "Desk monitor · specification example"),
+        ] {
+            let file_rect = find_text_rect(&out, "File").expect("File button visible");
+            out = click(&ctx, &mut app, file_rect.center());
+            let item = find_text_rect(&out, item_label)
+                .unwrap_or_else(|| panic!("File menu should open and show '{item_label}'"));
+            out = click(&ctx, &mut app, item.center());
+            assert_eq!(app.project.title, expected_title);
+        }
+    }
+
+    fn segments_intersect_or_overlap(a0: Pos2, a1: Pos2, b0: Pos2, b1: Pos2) -> bool {
+        let eps = 0.25_f32;
+        let a_horiz = (a0.y - a1.y).abs() <= eps;
+        let b_horiz = (b0.y - b1.y).abs() <= eps;
+        let a_vert = (a0.x - a1.x).abs() <= eps;
+        let b_vert = (b0.x - b1.x).abs() <= eps;
+        if a_horiz && b_vert {
+            let (ax0, ax1) = (a0.x.min(a1.x), a0.x.max(a1.x));
+            let (by0, by1) = (b0.y.min(b1.y), b0.y.max(b1.y));
+            ax0 - eps <= b0.x && b0.x <= ax1 + eps && by0 - eps <= a0.y && a0.y <= by1 + eps
+        } else if a_vert && b_horiz {
+            let (ay0, ay1) = (a0.y.min(a1.y), a0.y.max(a1.y));
+            let (bx0, bx1) = (b0.x.min(b1.x), b0.x.max(b1.x));
+            bx0 - eps <= a0.x && a0.x <= bx1 + eps && ay0 - eps <= b0.y && b0.y <= ay1 + eps
+        } else if a_horiz && b_horiz && (a0.y - b0.y).abs() <= eps {
+            let (ax0, ax1) = (a0.x.min(a1.x), a0.x.max(a1.x));
+            let (bx0, bx1) = (b0.x.min(b1.x), b0.x.max(b1.x));
+            ax0.max(bx0) <= ax1.min(bx1) + eps
+        } else if a_vert && b_vert && (a0.x - b0.x).abs() <= eps {
+            let (ay0, ay1) = (a0.y.min(a1.y), a0.y.max(a1.y));
+            let (by0, by1) = (b0.y.min(b1.y), b0.y.max(b1.y));
+            ay0.max(by0) <= ay1.min(by1) + eps
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn power_diagram_routes_separate_rails_without_crossings() -> Result<()> {
+        for project in [
+            Project::monitor()?,
+            Project::modes_demo()?,
+            power::example(false)?,
+            power::example(true)?,
+        ] {
+            let network = Network::new(&project, None);
+            let layout = build_power_diagram_layout(&project, None, &network, None, None);
+
+            // No two segments belonging to different rails may cross or overlap.
+            for (i, a) in layout.edges.iter().enumerate() {
+                for b in layout.edges.iter().skip(i + 1) {
+                    if a.rail_id == b.rail_id { continue; }
+                    for sa in a.points.windows(2) {
+                        for sb in b.points.windows(2) {
+                            assert!(
+                                !segments_intersect_or_overlap(sa[0], sa[1], sb[0], sb[1]),
+                                "{} has crossing/overlapping rails {} ({:?}) and {} ({:?})",
+                                project.title, a.label, sa, b.label, sb
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify Multi-output PMIC gives each output rail its own exit point and ordered targets.
+        let pmic = power::example(true)?;
+        let network = Network::new(&pmic, None);
+        let layout = build_power_diagram_layout(&pmic, None, &network, None, None);
+        let load_y = |title: &str| layout.nodes.iter().find(|n| n.title == title).unwrap().rect.top();
+        assert!(load_y("5 V load") < load_y("3.3 V load"));
+        assert!(load_y("3.3 V load") < load_y("1.8 V load"));
+
+        let pmic_edges: Vec<_> = layout.edges.iter().filter(|e| e.label != "net: +12V").collect();
+        assert_eq!(pmic_edges.len(), 3);
+        let start_ys: std::collections::BTreeSet<i32> = pmic_edges.iter().map(|e| e.points[0].y.round() as i32).collect();
+        assert_eq!(start_ys.len(), 3, "Each PMIC rail should leave from its own distinct y coordinate");
+
+        // Verify a top rail skipping a column routes above lower rails without crossing.
+        let mut skip_proj = Project::new();
+        let src = skip_proj.add_block(Role::Power, "Dual Source".into(), false)?;
+        let mid = skip_proj.add_block(Role::Power, "Mid Buck".into(), false)?;
+        let leaf = skip_proj.add_block(Role::Processing, "Dual Load".into(), false)?;
+
+        let mut r_top = Port::new(src, PortKind::Rail);
+        r_top.name = "AUX".into();
+        r_top.power_net = "+AUX".into();
+        r_top.min_uv = Some(5_000_000);
+        r_top.max_uv = Some(5_000_000);
+        skip_proj.set_port(r_top)?;
+
+        let mut r_bot = Port::new(src, PortKind::Rail);
+        r_bot.name = "MAIN".into();
+        r_bot.power_net = "+MAIN".into();
+        r_bot.min_uv = Some(12_000_000);
+        r_bot.max_uv = Some(12_000_000);
+        skip_proj.set_port(r_bot)?;
+
+        let mut mid_in = Port::new(mid, PortKind::Load);
+        mid_in.name = "VIN".into();
+        mid_in.power_net = "+MAIN".into();
+        mid_in.min_uv = Some(12_000_000);
+        mid_in.max_uv = Some(12_000_000);
+        skip_proj.set_port(mid_in)?;
+
+        let mut mid_out = Port::new(mid, PortKind::Rail);
+        mid_out.name = "3V3".into();
+        mid_out.power_net = "+3V3".into();
+        mid_out.min_uv = Some(3_300_000);
+        mid_out.max_uv = Some(3_300_000);
+        skip_proj.set_port(mid_out)?;
+
+        let mut l1 = Port::new(leaf, PortKind::Load);
+        l1.name = "VDD_AUX".into();
+        l1.power_net = "+AUX".into();
+        l1.min_uv = Some(5_000_000);
+        l1.max_uv = Some(5_000_000);
+        skip_proj.set_port(l1)?;
+
+        let mut l2 = Port::new(leaf, PortKind::Load);
+        l2.name = "VDD_3V3".into();
+        l2.power_net = "+3V3".into();
+        l2.min_uv = Some(3_300_000);
+        l2.max_uv = Some(3_300_000);
+        skip_proj.set_port(l2)?;
+
+        let net = Network::new(&skip_proj, None);
+        let skip_layout = build_power_diagram_layout(&skip_proj, None, &net, None, None);
+        for (i, a) in skip_layout.edges.iter().enumerate() {
+            for b in skip_layout.edges.iter().skip(i + 1) {
+                if a.rail_id == b.rail_id { continue; }
+                for sa in a.points.windows(2) {
+                    for sb in b.points.windows(2) {
+                        assert!(
+                            !segments_intersect_or_overlap(sa[0], sa[1], sb[0], sb[1]),
+                            "Skip-column routing crossed rails {} ({:?}) and {} ({:?})",
+                            a.label, sa, b.label, sb
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 

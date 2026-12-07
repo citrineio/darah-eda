@@ -370,8 +370,7 @@ mod tests {
         let first_input = project.conversions[0].input;
         let second_output = project.conversions[1].output;
         let second_input = project.conversions[1].input;
-        let incoming = project.bindings.iter().find(|wire| wire.target == second_input).unwrap().id;
-        project.unbind(incoming);
+        project.ports.iter_mut().find(|port| port.id == second_input).unwrap().power_net.clear();
         let network = Network::new(&project, None);
         let needs = unmet(&project, &network);
         let need = needs.iter().find(|need| need.input.id == second_input).unwrap();
@@ -390,7 +389,7 @@ mod tests {
     fn unconfirmed_pd_propagates_through_converters() -> Result<()> {
         let mut project = crate::power::example(false)?;
         let input = project.conversions[0].input;
-        let source = project.bindings.iter().find(|wire| wire.target == input).unwrap().source;
+        let source = project.effective_power_provider(input).unwrap();
         let output = project.conversions[1].output;
         let mut port = project.port(source).unwrap().clone();
         port.source = Some(Source { preset: Preset::Pd15, series: 1, contract_confirmed: false });

@@ -55,16 +55,18 @@ impl Report {
         for rail in &rails {
             paths.extend(limits.downstream(rail.id));
         }
-        for binding in project.bindings.iter().filter(|binding| {
-            scope.is_some() && project.port(binding.target).is_some_and(|port| port.kind.power() && in_scope(port))
-                && project.port(binding.source).is_some_and(|port| port.kind == PortKind::Rail && !in_scope(port))
-        }) {
-            // Retain incoming boundary loads even for a subsystem without a supply rail.
-            paths.extend(limits.downstream(binding.target));
+        for port in project.ports.iter().filter(|port| port.kind == PortKind::Load && in_scope(port)) {
+            if scope.is_some()
+                && project.effective_power_provider(port.id)
+                    .and_then(|source| project.port(source))
+                    .is_some_and(|source| source.kind == PortKind::Rail && !in_scope(source))
+            {
+                // Retain incoming boundary loads even for a subsystem without a supply rail.
+                paths.extend(limits.downstream(port.id));
+            }
         }
 
-        let feeder = |input| project.bindings.iter().find(|wire| wire.target == input)
-            .map(|wire| wire.source);
+        let feeder = |input| project.effective_power_provider(input);
         let mut context = paths.clone();
         let mut pending: Vec<_> = paths.iter().copied().collect();
         while let Some(id) = pending.pop() {
@@ -138,7 +140,7 @@ impl Report {
                 let target = edge.target();
                 let Some(destination) = project.port(target) else { continue };
                 let kind = match edge {
-                    Edge::Wire(_) => "Wire",
+                    Edge::Wire(target) => if project.bindings.iter().any(|b| b.source == id && b.target == target) { "Wire" } else { "Power net" },
                     Edge::Pass(_) => "Series pass-through",
                     Edge::Conversion(_) => "Converted input current",
                     Edge::Unspecified(_) => "Inferred conversion",
@@ -240,8 +242,8 @@ fn branch_draw(network: &Network, source: &Port, target: &Port, edge: Edge) -> D
 
 fn add_voltage(project: &Project, port: &Port, name: &str, inputs: &mut Section) {
     let provenance = if let Some(input) = project.inherited_rail_input(port.id) {
-        let provider = project.bindings.iter().find(|wire| wire.target == input)
-            .and_then(|wire| project.port(wire.source))
+        let provider = project.effective_power_provider(input)
+            .and_then(|id| project.port(id))
             .filter(|source| project.port(input).is_some_and(|entry| source.power.kind == entry.power.kind
                 && source.power.polarity == entry.power.polarity) && source.range().is_some());
         format!("Inherited through series protection from {}", port_ref(provider.map_or(input, |source| source.id)))

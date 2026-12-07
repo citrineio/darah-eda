@@ -574,16 +574,13 @@ pub fn example(pmic: bool) -> Result<Project> {
     let source = project.add_block(Role::Power, "12 V source".into(), false)?;
     let first = project.add_block(Role::Power, if pmic { "PMIC" } else { "5 V buck" }.into(), false)?;
     let second = if pmic { first } else { project.add_block(Role::Power, "3.3 V buck".into(), false)? };
-    let source_out = example_port(&mut project, source, PortKind::Rail, "12 V", 12_000_000, Some(900_000))?;
-    let first_in = example_port(&mut project, first, PortKind::Load, "VIN", 12_000_000, None)?;
-    let five = example_port(&mut project, first, PortKind::Rail, "5 V", 5_000_000, Some(900_000))?;
+    example_port(&mut project, source, PortKind::Rail, "12 V", "+12V", 12_000_000, Some(900_000))?;
+    let first_in = example_port(&mut project, first, PortKind::Load, "VIN", "+12V", 12_000_000, None)?;
+    let five = example_port(&mut project, first, PortKind::Rail, "5 V", "+5V", 5_000_000, Some(900_000))?;
     let second_in = if pmic { five } else {
-        let input = example_port(&mut project, second, PortKind::Load, "VIN", 5_000_000, None)?;
-        project.connect(five, input)?;
-        input
+        example_port(&mut project, second, PortKind::Load, "VIN", "+5V", 5_000_000, None)?
     };
-    let three = example_port(&mut project, second, PortKind::Rail, "3.3 V", 3_300_000, Some(500_000))?;
-    project.connect(source_out, first_in)?;
+    let three = example_port(&mut project, second, PortKind::Rail, "3.3 V", "+3V3", 3_300_000, Some(500_000))?;
     project.set_conversion(Conversion { input: first_in, output: five, kind: Kind::Buck,
         efficiency_bp: Some(9000), input_pf_bp: None, ground_ua: None, dropout_uv: None, isolation: Isolation::default() })?;
     project.set_conversion(if pmic {
@@ -593,28 +590,27 @@ pub fn example(pmic: bool) -> Result<Project> {
         Conversion { input: second_in, output: three, kind: Kind::Buck,
             efficiency_bp: Some(9000), input_pf_bp: None, ground_ua: None, dropout_uv: None, isolation: Isolation::default() }
     })?;
-    for (name, rail, voltage, current) in [
-        ("5 V load", five, 5_000_000, 100_000), ("3.3 V load", three, 3_300_000, 300_000),
+    for (name, net, voltage, current) in [
+        ("5 V load", "+5V", 5_000_000, 100_000), ("3.3 V load", "+3V3", 3_300_000, 300_000),
     ] {
         let block = project.add_block(Role::Custom, name.into(), false)?;
-        let load = example_port(&mut project, block, PortKind::Load, "Supply input", voltage, Some(current))?;
-        project.connect(rail, load)?;
+        example_port(&mut project, block, PortKind::Load, "Supply input", net, voltage, Some(current))?;
     }
     if pmic {
-        let rail = example_port(&mut project, first, PortKind::Rail, "1.8 V", 1_800_000, Some(500_000))?;
+        let rail = example_port(&mut project, first, PortKind::Rail, "1.8 V", "+1V8", 1_800_000, Some(500_000))?;
         project.set_conversion(Conversion { input: first_in, output: rail, kind: Kind::Buck,
             efficiency_bp: Some(9000), input_pf_bp: None, ground_ua: None, dropout_uv: None, isolation: Isolation::default() })?;
         let block = project.add_block(Role::Custom, "1.8 V load".into(), false)?;
-        let load = example_port(&mut project, block, PortKind::Load, "Supply input", 1_800_000, Some(200_000))?;
-        project.connect(rail, load)?;
+        example_port(&mut project, block, PortKind::Load, "Supply input", "+1V8", 1_800_000, Some(200_000))?;
     }
     project.validate()?;
     Ok(project)
 }
 
-fn example_port(project: &mut Project, block: Id, kind: PortKind, name: &str, voltage: u64, current: Option<u64>) -> Result<Id> {
+fn example_port(project: &mut Project, block: Id, kind: PortKind, name: &str, power_net: &str, voltage: u64, current: Option<u64>) -> Result<Id> {
     let mut port = crate::model::Port::new(block, kind);
     port.name = name.into();
+    port.power_net = power_net.into();
     port.min_uv = Some(voltage);
     port.max_uv = Some(voltage);
     port.current_ua = current;
@@ -627,9 +623,9 @@ mod tests {
     #[test]
     fn series_protection_preserves_upstream_load_demand()->Result<()> {
         let mut p=example(false)?;let input=p.conversions[0].input;
-        let old=p.bindings.iter().find(|b|b.target==input).unwrap().clone();
-        let expected=Network::new(&p,None).demand(old.source);
-        p.unbind(old.id);
+        let source=p.effective_power_provider(input).unwrap();
+        let expected=Network::new(&p,None).demand(source);
+        p.ports.iter_mut().find(|port| port.id==input).unwrap().power_net.clear();
         let block=p.add_block(Role::Custom,"Fuse".into(),false)?;
         let mut entry=crate::model::Port::new(block,PortKind::Load);entry.min_uv=Some(12_000_000);entry.max_uv=Some(12_000_000);
         let entry=p.set_port(entry)?;
@@ -637,8 +633,8 @@ mod tests {
         let exit=p.set_port(exit)?;
         let mut protection=crate::interfaces::Protection::new(block,entry,"Fuse");protection.shunt=false;protection.exit=Some(exit);
         protection.id=p.allocate()?;p.interfaces.protections.push(protection);
-        p.connect(old.source,entry)?;p.connect(exit,input)?;p.validate()?;
-        assert_eq!(Network::new(&p,None).demand(old.source),expected);
+        p.connect(source,entry)?;p.connect(exit,input)?;p.validate()?;
+        assert_eq!(Network::new(&p,None).demand(source),expected);
         Ok(())
     }
 
@@ -668,7 +664,7 @@ mod tests {
         let five = rail(&project, "5 V");
         let source = rail(&project, "12 V");
         let three = rail(&project, "3.3 V");
-        let load = project.bindings.iter().find(|b| b.source == three).unwrap().target;
+        let load = project.effective_rail_loads(three)[0];
         let mode = project.add_mode("Standby".into())?;
         project.set_mode_current(mode, load, Some(Some(0)))?;
         let normal = Network::new(&project, None);
@@ -725,8 +721,7 @@ mod tests {
         assert_eq!(network.demand(source), Demand { known_ua: 218_566, incomplete: false });
         let input = project.conversion(five).unwrap().input;
         assert!(project.remove_port(five).is_err());
-        let incoming = project.bindings.iter().find(|b| b.target == input).unwrap().id;
-        project.unbind(incoming);
+        project.ports.iter_mut().find(|port| port.id == input).unwrap().power_net.clear();
         assert!(project.preview_connection(three, input).unwrap_err().contains("power loop"));
         Ok(())
     }

@@ -81,6 +81,22 @@ impl Project {
         })
     }
 
+    pub fn boundary_links(&self, scope: Id) -> Vec<(Id, Id, bool)> {
+        let mut links: Vec<(Id, Id, bool)> = self.boundary_crossings(scope)
+            .map(|(wire, inbound)| (wire.source, wire.target, inbound))
+            .collect();
+        for load in self.ports.iter().filter(|port| port.kind == crate::model::PortKind::Load) {
+            if self.bindings.iter().any(|wire| wire.target == load.id) { continue; }
+            let Some(source) = self.power_net_source(&load.power_net) else { continue };
+            let from = self.block_in_scope(source.block, scope);
+            let to = self.block_in_scope(load.block, scope);
+            if from != to {
+                links.push((source.id, load.id, to));
+            }
+        }
+        links
+    }
+
     pub fn finding_in_scope(&self, finding: &Finding, scope: Option<Id>) -> bool {
         let Some(scope) = scope else { return true; };
         let inside = |id| self.port(id).is_some_and(|port| self.block_in_scope(port.block, scope));
@@ -144,6 +160,23 @@ mod tests {
         project.remove_subsystem(system)?;
         assert_eq!(project.subsystem(child).unwrap().parent, None);
         assert_eq!(project.block(consumer).unwrap().subsystem, Some(child));
+        project.validate()
+    }
+
+    #[test]
+    fn boundary_links_and_lines_include_power_net_crossings() -> Result<()> {
+        let mut project = Project::monitor()?;
+        let controller = project.blocks[1].id;
+        let scope = project.add_subsystem(
+            "Control unit".into(),
+            None,
+            BlockPosition { x: 0, y: 0 },
+            BlockSize { width: 300, height: 200 },
+            &[controller],
+        )?;
+        let power_lines = review::boundary_lines(&project, scope, None, false, true);
+        assert_eq!(power_lines.len(), 1);
+        assert!(power_lines[0].contains("Import") && power_lines[0].contains("net +3V3"), "{}", power_lines[0]);
         project.validate()
     }
 }
